@@ -196,7 +196,9 @@ impl SegmentWriter {
                     for value in values {
                         let facet = value.as_facet().ok_or_else(make_schema_error)?;
                         let facet_str = facet.encoded_str();
-                        let mut facet_tokenizer = facet_tokenizer.token_stream(facet_str);
+                        let mut facet_tokenizer = facet_tokenizer
+                            .token_stream_v2(facet_str)
+                            .map_err(crate::error::tokenization_error)?;
                         let mut indexing_position = IndexingPosition::default();
                         postings_writer.index_text(
                             doc_id,
@@ -217,7 +219,9 @@ impl SegmentWriter {
                             Value::Str(ref text) => {
                                 let text_analyzer =
                                     &mut self.per_field_text_analyzers[field.field_id() as usize];
-                                text_analyzer.token_stream(text)
+                                text_analyzer
+                                    .token_stream_v2(text)
+                                    .map_err(crate::error::tokenization_error)?
                             }
                             _ => {
                                 continue;

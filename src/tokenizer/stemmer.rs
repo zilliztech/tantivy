@@ -4,7 +4,7 @@ use std::mem;
 use rust_stemmers::{self, Algorithm};
 use serde::{Deserialize, Serialize};
 
-use super::{Token, TokenFilter, TokenStream, Tokenizer};
+use super::{Token, TokenFilter, TokenStream, TokenStreamResult, Tokenizer};
 
 /// Available stemmer languages.
 #[derive(Debug, Serialize, Deserialize, Eq, PartialEq, Copy, Clone)]
@@ -107,6 +107,18 @@ impl<T: Tokenizer> Tokenizer for StemmerFilter<T> {
             stemmer,
             buffer: String::new(),
         }
+    }
+
+    fn token_stream_v2<'a>(
+        &'a mut self,
+        text: &'a str,
+    ) -> TokenStreamResult<Self::TokenStream<'a>> {
+        let stemmer = rust_stemmers::Stemmer::create(self.stemmer_algorithm);
+        Ok(StemmerTokenStream {
+            tail: self.inner.token_stream_v2(text)?,
+            stemmer,
+            buffer: String::new(),
+        })
     }
 }
 

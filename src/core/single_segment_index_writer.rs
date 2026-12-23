@@ -8,6 +8,7 @@ pub struct SingleSegmentIndexWriter {
     segment_writer: SegmentWriter,
     segment: Segment,
     opstamp: Opstamp,
+    failure: Option<crate::TantivyError>,
 }
 
 impl SingleSegmentIndexWriter {
@@ -18,6 +19,7 @@ impl SingleSegmentIndexWriter {
             segment_writer,
             segment,
             opstamp: 0,
+            failure: None,
         })
     }
 
@@ -26,13 +28,26 @@ impl SingleSegmentIndexWriter {
     }
 
     pub fn add_document(&mut self, document: Document) -> crate::Result<()> {
+        if let Some(error) = &self.failure {
+            return Err(error.clone());
+        }
         let opstamp = self.opstamp;
         self.opstamp += 1;
-        self.segment_writer
-            .add_document(AddOperation { opstamp, document })
+        // A tokenization error may follow postings from an earlier field of
+        // this document. Never reuse its doc ID or publish a partial segment.
+        let result = self
+            .segment_writer
+            .add_document(AddOperation { opstamp, document });
+        if let Err(error) = &result {
+            self.failure = Some(error.clone());
+        }
+        result
     }
 
     pub fn finalize(self) -> crate::Result<Index> {
+        if let Some(error) = self.failure {
+            return Err(error);
+        }
         let max_doc = self.segment_writer.max_doc();
         self.segment_writer.finalize()?;
         let segment: Segment = self.segment.with_max_doc(max_doc);

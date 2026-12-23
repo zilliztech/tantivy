@@ -21,7 +21,7 @@
 //! // the "emoji" is dropped because its not an alphanum
 //! assert!(stream.next().is_none());
 //! ```
-use super::{Token, TokenFilter, TokenStream, Tokenizer};
+use super::{Token, TokenFilter, TokenStream, TokenStreamResult, Tokenizer};
 
 /// `TokenFilter` that removes all tokens that contain non
 /// ascii alphanumeric characters.
@@ -56,6 +56,15 @@ impl<T: Tokenizer> Tokenizer for AlphaNumOnlyFilterWrapper<T> {
         AlphaNumOnlyFilterStream {
             tail: self.0.token_stream(text),
         }
+    }
+
+    fn token_stream_v2<'a>(
+        &'a mut self,
+        text: &'a str,
+    ) -> TokenStreamResult<Self::TokenStream<'a>> {
+        Ok(AlphaNumOnlyFilterStream {
+            tail: self.0.token_stream_v2(text)?,
+        })
     }
 }
 

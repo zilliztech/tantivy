@@ -193,7 +193,8 @@ impl MoreLikeThis {
                     .collect::<Result<Vec<_>>>()?;
                 for fake_str in facets {
                     FacetTokenizer::default()
-                        .token_stream(fake_str)
+                        .token_stream_v2(fake_str)
+                        .map_err(crate::error::tokenization_error)?
                         .process(&mut |token| {
                             if self.is_noise_word(token.text.clone()) {
                                 let term = Term::from_field_text(field, &token.text);
@@ -222,7 +223,9 @@ impl MoreLikeThis {
                                 })
                                 .and_then(|tokenizer_name| tokenizer_manager.get(&tokenizer_name))
                             {
-                                let mut token_stream = tokenizer.token_stream(text);
+                                let mut token_stream = tokenizer
+                                    .token_stream_v2(text)
+                                    .map_err(crate::error::tokenization_error)?;
                                 token_stream.process(&mut |token| {
                                     if !self.is_noise_word(token.text.clone()) {
                                         let term = Term::from_field_text(field, &token.text);

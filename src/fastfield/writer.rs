@@ -149,7 +149,9 @@ impl FastFieldsWriter {
                         if let Some(tokenizer) =
                             &mut self.per_field_tokenizer[field_value.field().field_id() as usize]
                         {
-                            let mut token_stream = tokenizer.token_stream(text_val);
+                            let mut token_stream = tokenizer
+                                .token_stream_v2(text_val)
+                                .map_err(crate::error::tokenization_error)?;
                             token_stream.process(&mut |token: &Token| {
                                 self.columnar_writer.record_str(
                                     doc_id,
@@ -212,7 +214,7 @@ impl FastFieldsWriter {
                             &mut self.json_path_buffer,
                             &mut self.columnar_writer,
                             text_analyzer,
-                        );
+                        )?;
                     }
                     Value::IpAddr(ip_addr) => {
                         self.columnar_writer
@@ -264,7 +266,7 @@ fn record_json_obj_to_columnar_writer(
     json_path_buffer: &mut String,
     columnar_writer: &mut columnar::ColumnarWriter,
     tokenizer: &mut Option<TextAnalyzer>,
-) {
+) -> crate::Result<()> {
     for (key, child) in json_obj {
         let len_path = json_path_buffer.len();
         if !json_path_buffer.is_empty() {
@@ -289,10 +291,11 @@ fn record_json_obj_to_columnar_writer(
             json_path_buffer,
             columnar_writer,
             tokenizer,
-        );
+        )?;
         // popping our sub path.
         json_path_buffer.truncate(len_path);
     }
+    Ok(())
 }
 
 fn record_json_value_to_columnar_writer(
@@ -303,9 +306,9 @@ fn record_json_value_to_columnar_writer(
     json_path_writer: &mut String,
     columnar_writer: &mut columnar::ColumnarWriter,
     tokenizer: &mut Option<TextAnalyzer>,
-) {
+) -> crate::Result<()> {
     if remaining_depth_limit == 0 {
-        return;
+        return Ok(());
     }
     remaining_depth_limit -= 1;
     match json_val {
@@ -322,7 +325,9 @@ fn record_json_value_to_columnar_writer(
         }
         serde_json::Value::String(text) => {
             if let Some(text_analyzer) = tokenizer.as_mut() {
-                let mut token_stream = text_analyzer.token_stream(text);
+                let mut token_stream = text_analyzer
+                    .token_stream_v2(text)
+                    .map_err(crate::error::tokenization_error)?;
                 token_stream.process(&mut |token| {
                     columnar_writer.record_str(doc, json_path_writer.as_str(), &token.text);
                 })
@@ -340,7 +345,7 @@ fn record_json_value_to_columnar_writer(
                     json_path_writer,
                     columnar_writer,
                     tokenizer,
-                );
+                )?;
             }
         }
         serde_json::Value::Object(json_obj) => {
@@ -352,9 +357,10 @@ fn record_json_value_to_columnar_writer(
                 json_path_writer,
                 columnar_writer,
                 tokenizer,
-            );
+            )?;
         }
     }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -380,7 +386,8 @@ mod tests {
                 &mut json_path,
                 &mut columnar_writer,
                 &mut None,
-            );
+            )
+            .unwrap();
         }
         let mut buffer = Vec::new();
         columnar_writer

@@ -477,7 +477,9 @@ impl QueryParser {
                             tokenizer: option.tokenizer().to_string(),
                         })?;
                 let mut terms: Vec<Term> = Vec::new();
-                let mut token_stream = text_analyzer.token_stream(phrase);
+                let mut token_stream = text_analyzer.token_stream_v2(phrase).map_err(|err| {
+                    QueryParserError::UnsupportedQuery(format!("Tokenization failed: {err}"))
+                })?;
                 token_stream.process(&mut |token| {
                     let term = Term::from_field_text(field, &token.text);
                     terms.push(term);
@@ -909,7 +911,9 @@ fn generate_literals_for_str(
     text_analyzer: &mut TextAnalyzer,
 ) -> Result<Option<LogicalLiteral>, QueryParserError> {
     let mut terms: Vec<(usize, Term)> = Vec::new();
-    let mut token_stream = text_analyzer.token_stream(phrase);
+    let mut token_stream = text_analyzer
+        .token_stream_v2(phrase)
+        .map_err(|err| QueryParserError::UnsupportedQuery(format!("Tokenization failed: {err}")))?;
     token_stream.process(&mut |token| {
         let term = Term::from_field_text(field, &token.text);
         terms.push((token.position, term));
@@ -969,7 +973,8 @@ fn generate_literals_for_json_object(
     if let Some(term) = convert_to_fast_value_and_get_term(&mut json_term_writer, phrase) {
         logical_literals.push(LogicalLiteral::Term(term));
     }
-    let terms = set_string_and_get_terms(&mut json_term_writer, phrase, &mut text_analyzer);
+    let terms = set_string_and_get_terms(&mut json_term_writer, phrase, &mut text_analyzer)
+        .map_err(|err| QueryParserError::UnsupportedQuery(format!("Tokenization failed: {err}")))?;
     drop(json_term_writer);
     if terms.len() <= 1 {
         for (_, term) in terms {

@@ -1,6 +1,6 @@
 /// The tokenizer module contains all of the tools used to process
 /// text in `tantivy`.
-use tokenizer_api::{BoxTokenStream, TokenFilter, Tokenizer};
+use tokenizer_api::{BoxTokenStream, TokenFilter, TokenStreamResult, Tokenizer};
 
 use crate::tokenizer::empty_tokenizer::EmptyTokenizer;
 
@@ -19,6 +19,13 @@ impl Tokenizer for Box<dyn BoxableTokenizer> {
     fn token_stream<'a>(&'a mut self, text: &'a str) -> Self::TokenStream<'a> {
         (**self).box_token_stream(text)
     }
+
+    fn token_stream_v2<'a>(
+        &'a mut self,
+        text: &'a str,
+    ) -> TokenStreamResult<Self::TokenStream<'a>> {
+        (**self).box_token_stream_v2(text)
+    }
 }
 
 impl Clone for Box<dyn BoxableTokenizer> {
@@ -33,6 +40,15 @@ impl Clone for Box<dyn BoxableTokenizer> {
 pub trait BoxableTokenizer: 'static + Send + Sync {
     /// Creates a boxed token stream for a given `str`.
     fn box_token_stream<'a>(&'a mut self, text: &'a str) -> BoxTokenStream<'a>;
+
+    /// Opens a boxed token stream, preserving tokenizer errors when available.
+    fn box_token_stream_v2<'a>(
+        &'a mut self,
+        text: &'a str,
+    ) -> TokenStreamResult<BoxTokenStream<'a>> {
+        Ok(self.box_token_stream(text))
+    }
+
     /// Clone this tokenizer.
     fn box_clone(&self) -> Box<dyn BoxableTokenizer>;
 }
@@ -41,6 +57,14 @@ impl<T: Tokenizer> BoxableTokenizer for T {
     fn box_token_stream<'a>(&'a mut self, text: &'a str) -> BoxTokenStream<'a> {
         BoxTokenStream::new(self.token_stream(text))
     }
+
+    fn box_token_stream_v2<'a>(
+        &'a mut self,
+        text: &'a str,
+    ) -> TokenStreamResult<BoxTokenStream<'a>> {
+        self.token_stream_v2(text).map(BoxTokenStream::new)
+    }
+
     fn box_clone(&self) -> Box<dyn BoxableTokenizer> {
         Box::new(self.clone())
     }
@@ -67,6 +91,14 @@ impl TextAnalyzer {
     /// Creates a token stream for a given `str`.
     pub fn token_stream<'a>(&'a mut self, text: &'a str) -> BoxTokenStream<'a> {
         self.tokenizer.token_stream(text)
+    }
+
+    /// Opens a token stream and propagates errors from the tokenizer and filters.
+    pub fn token_stream_v2<'a>(
+        &'a mut self,
+        text: &'a str,
+    ) -> TokenStreamResult<BoxTokenStream<'a>> {
+        self.tokenizer.token_stream_v2(text)
     }
 }
 
@@ -125,6 +157,68 @@ mod tests {
 
     use super::*;
     use crate::tokenizer::{LowerCaser, RemoveLongFilter, SimpleTokenizer};
+
+    #[test]
+    fn test_legacy_tokenizer_supports_both_stream_methods() {
+        #[derive(Clone, Default)]
+        struct LegacyTokenizer(SimpleTokenizer);
+
+        impl Tokenizer for LegacyTokenizer {
+            type TokenStream<'a> = <SimpleTokenizer as Tokenizer>::TokenStream<'a>;
+
+            fn token_stream<'a>(&'a mut self, text: &'a str) -> Self::TokenStream<'a> {
+                self.0.token_stream(text)
+            }
+        }
+
+        let mut analyzer = TextAnalyzer::builder(LegacyTokenizer::default())
+            .filter_dynamic(LowerCaser)
+            .build();
+        assert_eq!(analyzer.token_stream("Hello").next().unwrap().text, "hello");
+        assert_eq!(
+            analyzer
+                .token_stream_v2("Hello")
+                .unwrap()
+                .next()
+                .unwrap()
+                .text,
+            "hello"
+        );
+    }
+
+    #[test]
+    fn test_token_stream_error_through_filters() {
+        #[derive(Clone)]
+        struct FailingTokenizer;
+
+        impl Tokenizer for FailingTokenizer {
+            type TokenStream<'a> = crate::tokenizer::empty_tokenizer::EmptyTokenStream;
+
+            fn token_stream<'a>(&'a mut self, _text: &'a str) -> Self::TokenStream<'a> {
+                Default::default()
+            }
+
+            fn token_stream_v2<'a>(
+                &'a mut self,
+                _text: &'a str,
+            ) -> TokenStreamResult<Self::TokenStream<'a>> {
+                Err(std::io::Error::from(std::io::ErrorKind::InvalidData).into())
+            }
+        }
+
+        let mut analyzer = TextAnalyzer::builder(FailingTokenizer)
+            .filter(LowerCaser)
+            .filter_dynamic(RemoveLongFilter::limit(40))
+            .build();
+        assert!(analyzer.token_stream("input").next().is_none());
+        let Err(err) = analyzer.token_stream_v2("input") else {
+            panic!("expected tokenizer error");
+        };
+        assert_eq!(
+            err.downcast_ref::<std::io::Error>().unwrap().kind(),
+            std::io::ErrorKind::InvalidData
+        );
+    }
 
     #[test]
     fn test_text_analyzer_builder() {

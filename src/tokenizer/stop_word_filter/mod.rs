@@ -21,7 +21,7 @@ use rustc_hash::FxHashSet;
 
 #[cfg(feature = "stopwords")]
 use super::Language;
-use super::{Token, TokenFilter, TokenStream, Tokenizer};
+use super::{Token, TokenFilter, TokenStream, TokenStreamResult, Tokenizer};
 
 /// `TokenFilter` that removes stop words from a token stream
 #[derive(Clone)]
@@ -96,6 +96,16 @@ impl<T: Tokenizer> Tokenizer for StopWordFilterWrapper<T> {
             words: self.words.clone(),
             tail: self.inner.token_stream(text),
         }
+    }
+
+    fn token_stream_v2<'a>(
+        &'a mut self,
+        text: &'a str,
+    ) -> TokenStreamResult<Self::TokenStream<'a>> {
+        Ok(StopWordFilterStream {
+            words: self.words.clone(),
+            tail: self.inner.token_stream_v2(text)?,
+        })
     }
 }
 

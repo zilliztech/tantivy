@@ -85,7 +85,7 @@ pub(crate) fn index_json_values<'a>(
             postings_writer,
             ctx,
             &mut positions_per_path,
-        );
+        )?;
     }
     Ok(())
 }
@@ -98,7 +98,7 @@ fn index_json_object(
     postings_writer: &mut dyn PostingsWriter,
     ctx: &mut IndexingContext,
     positions_per_path: &mut IndexingPositionsPerPath,
-) {
+) -> crate::Result<()> {
     for (json_path_segment, json_value) in json_value {
         json_term_writer.push_path_segment(json_path_segment);
         index_json_value(
@@ -109,9 +109,10 @@ fn index_json_object(
             postings_writer,
             ctx,
             positions_per_path,
-        );
+        )?;
         json_term_writer.pop_path_segment();
     }
+    Ok(())
 }
 
 fn index_json_value(
@@ -122,7 +123,7 @@ fn index_json_value(
     postings_writer: &mut dyn PostingsWriter,
     ctx: &mut IndexingContext,
     positions_per_path: &mut IndexingPositionsPerPath,
-) {
+) -> crate::Result<()> {
     match json_value {
         serde_json::Value::Null => {}
         serde_json::Value::Bool(val_bool) => {
@@ -141,7 +142,9 @@ fn index_json_value(
         }
         serde_json::Value::String(text) => match infer_type_from_str(text) {
             TextOrDateTime::Text(text) => {
-                let mut token_stream = text_analyzer.token_stream(text);
+                let mut token_stream = text_analyzer
+                    .token_stream_v2(text)
+                    .map_err(crate::error::tokenization_error)?;
                 // TODO make sure the chain position works out.
                 json_term_writer.close_path_and_set_type(Type::Str);
                 let indexing_position = positions_per_path.get_position(json_term_writer.term());
@@ -168,7 +171,7 @@ fn index_json_value(
                     postings_writer,
                     ctx,
                     positions_per_path,
-                );
+                )?;
             }
         }
         serde_json::Value::Object(map) => {
@@ -180,9 +183,10 @@ fn index_json_value(
                 postings_writer,
                 ctx,
                 positions_per_path,
-            );
+            )?;
         }
     }
+    Ok(())
 }
 
 enum TextOrDateTime<'a> {
@@ -240,11 +244,11 @@ pub(crate) fn set_string_and_get_terms(
     json_term_writer: &mut JsonTermWriter,
     value: &str,
     text_analyzer: &mut TextAnalyzer,
-) -> Vec<(usize, Term)> {
+) -> tokenizer_api::TokenStreamResult<Vec<(usize, Term)>> {
     let mut positions_and_terms = Vec::<(usize, Term)>::new();
     json_term_writer.close_path_and_set_type(Type::Str);
     let term_num_bytes = json_term_writer.term_buffer.len_bytes();
-    let mut token_stream = text_analyzer.token_stream(value);
+    let mut token_stream = text_analyzer.token_stream_v2(value)?;
     token_stream.process(&mut |token| {
         json_term_writer
             .term_buffer
@@ -254,7 +258,7 @@ pub(crate) fn set_string_and_get_terms(
             .append_bytes(token.text.as_bytes());
         positions_and_terms.push((token.position, json_term_writer.term().clone()));
     });
-    positions_and_terms
+    Ok(positions_and_terms)
 }
 
 /// Writes a value of a JSON field to a `Term`.

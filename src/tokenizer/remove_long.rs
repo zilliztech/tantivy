@@ -12,7 +12,7 @@
 //! assert_eq!(stream.next().unwrap().text, "nice");
 //! assert!(stream.next().is_none());
 //! ```
-use super::{Token, TokenFilter, TokenStream, Tokenizer};
+use super::{Token, TokenFilter, TokenStream, TokenStreamResult, Tokenizer};
 
 /// `RemoveLongFilter` removes tokens that are longer
 /// than a given number of bytes (in UTF-8 representation).
@@ -62,6 +62,16 @@ impl<T: Tokenizer> Tokenizer for RemoveLongFilterWrapper<T> {
             token_length_limit: self.length_limit,
             tail: self.inner.token_stream(text),
         }
+    }
+
+    fn token_stream_v2<'a>(
+        &'a mut self,
+        text: &'a str,
+    ) -> TokenStreamResult<Self::TokenStream<'a>> {
+        Ok(RemoveLongFilterStream {
+            token_length_limit: self.length_limit,
+            tail: self.inner.token_stream_v2(text)?,
+        })
     }
 }
 
