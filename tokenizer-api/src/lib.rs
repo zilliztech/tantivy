@@ -51,6 +51,10 @@ impl Token {
     }
 }
 
+/// Result of opening a token stream. Tokenizers can report errors before
+/// indexing or querying consumes any tokens.
+pub type TokenStreamResult<T> = Result<T, Box<dyn std::error::Error + Send + Sync + 'static>>;
+
 /// `Tokenizer` are in charge of splitting text into a stream of token
 /// before indexing.
 pub trait Tokenizer: 'static + Clone + Send + Sync {
@@ -58,6 +62,16 @@ pub trait Tokenizer: 'static + Clone + Send + Sync {
     type TokenStream<'a>: TokenStream;
     /// Creates a token stream for a given `str`.
     fn token_stream<'a>(&'a mut self, text: &'a str) -> Self::TokenStream<'a>;
+
+    /// Opens a token stream and reports any failure during creation.
+    /// Tokenizers that can fail should override this method. Wrappers should
+    /// call the inner tokenizer's `token_stream_v2` to preserve its errors.
+    fn token_stream_v2<'a>(
+        &'a mut self,
+        text: &'a str,
+    ) -> TokenStreamResult<Self::TokenStream<'a>> {
+        Ok(self.token_stream(text))
+    }
 }
 
 /// Simple wrapper of `Box<dyn TokenStream + 'a>`.

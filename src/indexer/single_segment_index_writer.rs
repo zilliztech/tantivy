@@ -68,8 +68,7 @@ impl<D: Document> SingleSegmentIndexWriter<D> {
             let segment_writer = self
                 .join_handle
                 .await
-                .map_err(|_| error_in_index_worker_thread("Worker thread panicked."))?
-                .map_err(|_| error_in_index_worker_thread("Worker thread failed."))?;
+                .map_err(|_| error_in_index_worker_thread("Worker thread panicked."))??;
 
             let max_doc = segment_writer.max_doc();
             segment_writer.finalize().await?;

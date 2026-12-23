@@ -135,7 +135,9 @@ impl FastFieldsWriter {
                     if let Some(tokenizer) =
                         &mut self.per_field_tokenizer[field.field_id() as usize]
                     {
-                        let mut token_stream = tokenizer.token_stream(val);
+                        let mut token_stream = tokenizer
+                            .token_stream_v2(val)
+                            .map_err(crate::error::tokenization_error)?;
                         token_stream.process(&mut |token: &Token| {
                             self.columnar_writer
                                 .record_str(doc_id, field_name, &token.text);
@@ -213,7 +215,7 @@ impl FastFieldsWriter {
                     &mut self.json_path_buffer,
                     &mut self.columnar_writer,
                     text_analyzer,
-                );
+                )?;
             }
         }
 
@@ -236,7 +238,7 @@ fn record_json_obj_to_columnar_writer<'a, V: Value<'a>>(
     json_path_buffer: &mut JsonPathWriter,
     columnar_writer: &mut columnar::ColumnarWriter,
     tokenizer: &mut Option<TextAnalyzer>,
-) {
+) -> crate::Result<()> {
     for (key, child) in json_visitor {
         json_path_buffer.push(key);
         record_json_value_to_columnar_writer(
@@ -246,9 +248,10 @@ fn record_json_obj_to_columnar_writer<'a, V: Value<'a>>(
             json_path_buffer,
             columnar_writer,
             tokenizer,
-        );
+        )?;
         json_path_buffer.pop();
     }
+    Ok(())
 }
 
 fn record_json_value_to_columnar_writer<'a, V: Value<'a>>(
@@ -258,9 +261,9 @@ fn record_json_value_to_columnar_writer<'a, V: Value<'a>>(
     json_path_writer: &mut JsonPathWriter,
     columnar_writer: &mut columnar::ColumnarWriter,
     tokenizer: &mut Option<TextAnalyzer>,
-) {
+) -> crate::Result<()> {
     if remaining_depth_limit == 0 {
-        return;
+        return Ok(());
     }
     remaining_depth_limit -= 1;
 
@@ -269,7 +272,9 @@ fn record_json_value_to_columnar_writer<'a, V: Value<'a>>(
             ReferenceValueLeaf::Null => {} // TODO: Handle null
             ReferenceValueLeaf::Str(val) => {
                 if let Some(text_analyzer) = tokenizer.as_mut() {
-                    let mut token_stream = text_analyzer.token_stream(val);
+                    let mut token_stream = text_analyzer
+                        .token_stream_v2(val)
+                        .map_err(crate::error::tokenization_error)?;
                     token_stream.process(&mut |token| {
                         columnar_writer.record_str(doc, json_path_writer.as_str(), &token.text);
                     })
@@ -330,7 +335,7 @@ fn record_json_value_to_columnar_writer<'a, V: Value<'a>>(
                     json_path_writer,
                     columnar_writer,
                     tokenizer,
-                );
+                )?;
             }
         }
         ReferenceValue::Object(object) => {
@@ -341,9 +346,10 @@ fn record_json_value_to_columnar_writer<'a, V: Value<'a>>(
                 json_path_writer,
                 columnar_writer,
                 tokenizer,
-            );
+            )?;
         }
     }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -370,7 +376,8 @@ mod tests {
                 &mut json_path,
                 &mut columnar_writer,
                 &mut None,
-            );
+            )
+            .unwrap();
         }
         let mut buffer = Vec::new();
         columnar_writer

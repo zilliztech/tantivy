@@ -413,9 +413,18 @@ impl<D: Document> IndexWriter<D> {
         Ok(index_writer)
     }
 
-    fn drop_sender(&mut self) {
-        let (sender, _receiver) = async_channel::bounded(1);
-        self.operation_sender = Arc::new(sender);
+    // Close the current batch and join every worker, even if one failed.
+    // Do not replace the failed status: a retry must not publish a partial commit.
+    fn join_indexing_workers(&mut self) -> crate::Result<()> {
+        self.operation_sender.close();
+        let mut result = Ok(());
+        for worker in self.workers_join_handle.drain(..) {
+            let outcome = get_tokio_indexing_worker_pool()
+                .block_on(worker)
+                .unwrap_or_else(|err| Err(TantivyError::ErrorInThread(format!("{err:?}"))));
+            result = result.and(outcome);
+        }
+        self.index_writer_status.failure().map_or(result, Err)
     }
 
     /// Accessor to the index.
@@ -426,17 +435,7 @@ impl<D: Document> IndexWriter<D> {
     /// If there are some merging threads, blocks until they all finish their work and
     /// then drop the `IndexWriter`.
     pub fn wait_merging_threads(mut self) -> crate::Result<()> {
-        // this will stop the indexing thread,
-        // dropping the last reference to the segment_updater.
-        self.drop_sender();
-
-        let former_workers_handles = std::mem::take(&mut self.workers_join_handle);
-        for join_handle in former_workers_handles {
-            get_tokio_indexing_worker_pool()
-                .block_on(join_handle)
-                .map_err(|_| error_in_index_worker_thread("Worker thread panicked."))?
-                .map_err(|_| error_in_index_worker_thread("Worker thread failed."))?;
-        }
+        let indexing_result = self.join_indexing_workers();
 
         let result = self
             .segment_updater
@@ -447,7 +446,7 @@ impl<D: Document> IndexWriter<D> {
             error!("Some merging thread failed {:?}", e);
         }
 
-        result
+        indexing_result.and(result)
     }
 
     #[doc(hidden)]
@@ -523,7 +522,7 @@ impl<D: Document> IndexWriter<D> {
                         return Ok(());
                     }
                 }
-                index_documents(
+                if let Err(err) = index_documents(
                     mem_budget,
                     index.new_segment(),
                     first_batch,
@@ -531,7 +530,11 @@ impl<D: Document> IndexWriter<D> {
                     &segment_updater,
                     delete_cursor.clone(),
                 )
-                .await?;
+                .await
+                {
+                    index_writer_bomb.fail(err.clone());
+                    return Err(err);
+                }
             }
         });
         self.worker_id += 1;
@@ -616,14 +619,7 @@ impl<D: Document> IndexWriter<D> {
         segment_updater.start_merge(merge_operation)
     }
 
-    /// Closes the current document channel send.
-    /// and replace all the channels by new ones.
-    ///
-    /// The current workers will keep on indexing
-    /// the pending document and stop
-    /// when no documents are remaining.
-    ///
-    /// Returns the former segment_ready channel.
+    /// Install a fresh queue only after all previous workers succeeded.
     fn recreate_document_channel(&mut self) {
         let (document_sender, document_receiver): (AddBatchSender<D>, AddBatchReceiver<D>) =
             async_channel::bounded(PIPELINE_MAX_SIZE_IN_DOCS);
@@ -713,20 +709,9 @@ impl<D: Document> IndexWriter<D> {
         // committed segments.
         info!("Preparing commit");
 
-        // this will drop the current document channel
-        // and recreate a new one.
+        self.join_indexing_workers()?;
         self.recreate_document_channel();
-
-        let former_workers_join_handle = std::mem::take(&mut self.workers_join_handle);
-
-        for worker_handle in former_workers_join_handle {
-            let indexing_worker_result =
-                get_tokio_indexing_worker_pool()
-                    .block_on(worker_handle)
-                    .map_err(|e| TantivyError::ErrorInThread(format!("{e:?}")))?;
-            indexing_worker_result?;
-            self.add_indexing_worker()?;
-        }
+        self.start_workers()?;
 
         let commit_opstamp = self.stamper.stamp();
         let prepared_commit = PreparedCommit::new(self, commit_opstamp);
@@ -961,7 +946,7 @@ impl<D: Document> IndexWriter<D> {
     }
 
     fn send_add_documents_batch(&self, add_ops: AddBatch<D>) -> crate::Result<()> {
-        if self.index_writer_status.is_alive() {
+        if !self.operation_sender.is_closed() {
             let sender: Arc<async_channel::Sender<SmallVec<[AddOperation<D>; 4]>>> =
                 Arc::clone(&self.operation_sender);
             if get_tokio_indexing_worker_pool()
@@ -970,17 +955,17 @@ impl<D: Document> IndexWriter<D> {
                 return Ok(());
             }
         }
-        Err(error_in_index_worker_thread("An index writer was killed."))
+        Err(self
+            .index_writer_status
+            .failure()
+            .unwrap_or_else(|| error_in_index_worker_thread("An index writer was killed.")))
     }
 }
 
 impl<D: Document> Drop for IndexWriter<D> {
     fn drop(&mut self) {
         self.segment_updater.kill();
-        self.drop_sender();
-        for work in self.workers_join_handle.drain(..) {
-            let _ = get_tokio_indexing_worker_pool().block_on(work);
-        }
+        let _ = self.join_indexing_workers();
     }
 }
 

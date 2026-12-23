@@ -78,7 +78,7 @@ fn index_json_object<'a, V: Value<'a>>(
     postings_writer: &mut dyn PostingsWriter,
     ctx: &mut IndexingContext,
     positions_per_path: &mut IndexingPositionsPerPath,
-) {
+) -> crate::Result<()> {
     for (json_path_segment, json_value_visitor) in json_visitor {
         if json_path_segment.as_bytes().contains(&JSON_END_OF_PATH) {
             continue;
@@ -93,9 +93,10 @@ fn index_json_object<'a, V: Value<'a>>(
             postings_writer,
             ctx,
             positions_per_path,
-        );
+        )?;
         json_path_writer.pop();
     }
+    Ok(())
 }
 
 #[expect(clippy::too_many_arguments)]
@@ -108,7 +109,7 @@ pub(crate) fn index_json_value<'a, V: Value<'a>>(
     postings_writer: &mut dyn PostingsWriter,
     ctx: &mut IndexingContext,
     positions_per_path: &mut IndexingPositionsPerPath,
-) {
+) -> crate::Result<()> {
     let set_path_id = |term_buffer: &mut Term, unordered_id: u32| {
         term_buffer.truncate_value_bytes(0);
         term_buffer.append_bytes(&unordered_id.to_be_bytes());
@@ -121,7 +122,9 @@ pub(crate) fn index_json_value<'a, V: Value<'a>>(
         ReferenceValue::Leaf(leaf) => match leaf {
             ReferenceValueLeaf::Null => {}
             ReferenceValueLeaf::Str(val) => {
-                let mut token_stream = text_analyzer.token_stream(val);
+                let mut token_stream = text_analyzer
+                    .token_stream_v2(val)
+                    .map_err(crate::error::tokenization_error)?;
                 let unordered_id = ctx
                     .path_to_unordered_id
                     .get_or_allocate_unordered_id(json_path_writer.as_str());
@@ -216,7 +219,7 @@ pub(crate) fn index_json_value<'a, V: Value<'a>>(
                     postings_writer,
                     ctx,
                     positions_per_path,
-                );
+                )?;
             }
         }
         ReferenceValue::Object(object) => {
@@ -229,9 +232,10 @@ pub(crate) fn index_json_value<'a, V: Value<'a>>(
                 postings_writer,
                 ctx,
                 positions_per_path,
-            );
+            )?;
         }
     }
+    Ok(())
 }
 
 /// Tries to infer a JSON type from a string and append it to the term.

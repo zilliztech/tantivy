@@ -1,6 +1,6 @@
 use std::mem;
 
-use super::{Token, TokenFilter, TokenStream, Tokenizer};
+use super::{Token, TokenFilter, TokenStream, TokenStreamResult, Tokenizer};
 
 /// Token filter that lowercase terms.
 #[derive(Clone)]
@@ -32,6 +32,17 @@ impl<T: Tokenizer> Tokenizer for LowerCaserFilter<T> {
             tail: self.tokenizer.token_stream(text),
             buffer: &mut self.buffer,
         }
+    }
+
+    fn token_stream_v2<'a>(
+        &'a mut self,
+        text: &'a str,
+    ) -> TokenStreamResult<Self::TokenStream<'a>> {
+        self.buffer.clear();
+        Ok(LowerCaserTokenStream {
+            tail: self.tokenizer.token_stream_v2(text)?,
+            buffer: &mut self.buffer,
+        })
     }
 }
 

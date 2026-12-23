@@ -207,8 +207,10 @@ fn search_fragments(
     text: &str,
     terms: &BTreeMap<String, Score>,
     max_num_chars: usize,
-) -> Vec<FragmentCandidate> {
-    let mut token_stream = tokenizer.token_stream(text);
+) -> crate::Result<Vec<FragmentCandidate>> {
+    let mut token_stream = tokenizer
+        .token_stream_v2(text)
+        .map_err(crate::error::tokenization_error)?;
     let mut fragment = FragmentCandidate::new(0);
     let mut fragments: Vec<FragmentCandidate> = vec![];
     while let Some(next) = token_stream.next() {
@@ -224,7 +226,7 @@ fn search_fragments(
         fragments.push(fragment)
     }
 
-    fragments
+    Ok(fragments)
 }
 
 /// Returns a Snippet
@@ -462,15 +464,24 @@ impl SnippetGenerator {
         self.snippet(text.trim())
     }
 
-    /// Generates a snippet for the given text.
+    /// Generates a snippet for the given text. Returns an empty snippet if
+    /// tokenization fails. Use [`Self::try_snippet`] to handle that error.
     pub fn snippet(&self, text: &str) -> Snippet {
+        self.try_snippet(text).unwrap_or_else(|_| Snippet::empty())
+    }
+
+    /// Generates a snippet, returning any error from the field tokenizer.
+    pub fn try_snippet(&self, text: &str) -> crate::Result<Snippet> {
         let fragment_candidates = search_fragments(
             &mut self.tokenizer.clone(),
             text,
             &self.terms_text,
             self.max_num_chars,
-        );
-        select_best_fragment_combination(&fragment_candidates[..], text)
+        )?;
+        Ok(select_best_fragment_combination(
+            &fragment_candidates[..],
+            text,
+        ))
     }
 }
 
@@ -513,7 +524,8 @@ Survey in 2016, 2017, and 2018."#;
             TEST_TEXT,
             &terms,
             100,
-        );
+        )
+        .unwrap();
         assert_eq!(fragments.len(), 7);
         {
             let first = &fragments[0];
@@ -545,7 +557,8 @@ Survey in 2016, 2017, and 2018."#;
                 TEST_TEXT,
                 &terms,
                 20,
-            );
+            )
+            .unwrap();
             {
                 let first = &fragments[0];
                 assert_eq!(first.score, 1.0);
@@ -564,7 +577,8 @@ Survey in 2016, 2017, and 2018."#;
                 TEST_TEXT,
                 &terms,
                 20,
-            );
+            )
+            .unwrap();
             // assert_eq!(fragments.len(), 7);
             {
                 let first = &fragments[0];
@@ -584,7 +598,7 @@ Survey in 2016, 2017, and 2018."#;
         terms.insert(String::from("c"), 1.0);
 
         let fragments =
-            search_fragments(&mut From::from(SimpleTokenizer::default()), text, &terms, 3);
+            search_fragments(&mut From::from(SimpleTokenizer::default()), text, &terms, 3).unwrap();
 
         assert_eq!(fragments.len(), 1);
         {
@@ -607,7 +621,7 @@ Survey in 2016, 2017, and 2018."#;
         terms.insert(String::from("f"), 1.0);
 
         let fragments =
-            search_fragments(&mut From::from(SimpleTokenizer::default()), text, &terms, 3);
+            search_fragments(&mut From::from(SimpleTokenizer::default()), text, &terms, 3).unwrap();
 
         assert_eq!(fragments.len(), 2);
         {
@@ -631,7 +645,7 @@ Survey in 2016, 2017, and 2018."#;
         terms.insert(String::from("a"), 0.9);
 
         let fragments =
-            search_fragments(&mut From::from(SimpleTokenizer::default()), text, &terms, 7);
+            search_fragments(&mut From::from(SimpleTokenizer::default()), text, &terms, 7).unwrap();
 
         assert_eq!(fragments.len(), 2);
         {
@@ -654,7 +668,7 @@ Survey in 2016, 2017, and 2018."#;
         terms.insert(String::from("z"), 1.0);
 
         let fragments =
-            search_fragments(&mut From::from(SimpleTokenizer::default()), text, &terms, 3);
+            search_fragments(&mut From::from(SimpleTokenizer::default()), text, &terms, 3).unwrap();
 
         assert_eq!(fragments.len(), 0);
 
@@ -670,7 +684,7 @@ Survey in 2016, 2017, and 2018."#;
 
         let terms = BTreeMap::new();
         let fragments =
-            search_fragments(&mut From::from(SimpleTokenizer::default()), text, &terms, 3);
+            search_fragments(&mut From::from(SimpleTokenizer::default()), text, &terms, 3).unwrap();
         assert_eq!(fragments.len(), 0);
 
         let snippet = select_best_fragment_combination(&fragments[..], text);
@@ -784,7 +798,8 @@ Survey in 2016, 2017, and 2018."#;
             text,
             &terms,
             3,
-        );
+        )
+        .unwrap();
 
         assert_eq!(fragments.len(), 1);
         {
@@ -807,7 +822,8 @@ Survey in 2016, 2017, and 2018."#;
             TEST_TEXT,
             &terms,
             100,
-        );
+        )
+        .unwrap();
         let mut snippet = select_best_fragment_combination(&fragments[..], TEST_TEXT);
         assert_eq!(
             snippet.to_html(),

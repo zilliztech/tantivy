@@ -1,6 +1,6 @@
 use std::mem;
 
-use super::{Token, TokenFilter, TokenStream, Tokenizer};
+use super::{Token, TokenFilter, TokenStream, TokenStreamResult, Tokenizer};
 
 /// This class converts alphabetic, numeric, and symbolic Unicode characters
 /// which are not in the first 127 ASCII characters (the "Basic Latin" Unicode
@@ -34,6 +34,17 @@ impl<T: Tokenizer> Tokenizer for AsciiFoldingFilterWrapper<T> {
             buffer: &mut self.buffer,
             tail: self.tokenizer.token_stream(text),
         }
+    }
+
+    fn token_stream_v2<'a>(
+        &'a mut self,
+        text: &'a str,
+    ) -> TokenStreamResult<Self::TokenStream<'a>> {
+        self.buffer.clear();
+        Ok(AsciiFoldingFilterTokenStream {
+            buffer: &mut self.buffer,
+            tail: self.tokenizer.token_stream_v2(text)?,
+        })
     }
 }
 

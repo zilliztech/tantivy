@@ -180,7 +180,9 @@ impl SegmentWriter {
                         let value = value.as_value();
 
                         let facet_str = value.as_facet().ok_or_else(make_schema_error)?;
-                        let mut facet_tokenizer = facet_tokenizer.token_stream(facet_str);
+                        let mut facet_tokenizer = facet_tokenizer
+                            .token_stream_v2(facet_str)
+                            .map_err(crate::error::tokenization_error)?;
                         let mut indexing_position = IndexingPosition::default();
                         postings_writer.index_text(
                             doc_id,
@@ -199,7 +201,9 @@ impl SegmentWriter {
                         let mut token_stream = if let Some(text) = value.as_str() {
                             let text_analyzer =
                                 &mut self.per_field_text_analyzers[field.field_id() as usize];
-                            text_analyzer.token_stream(text)
+                            text_analyzer
+                                .token_stream_v2(text)
+                                .map_err(crate::error::tokenization_error)?
                         } else if let Some(tok_str) = value.into_pre_tokenized_text() {
                             BoxTokenStream::new(PreTokenizedStream::from(*tok_str.clone()))
                         } else {
@@ -321,7 +325,7 @@ impl SegmentWriter {
                             postings_writer,
                             ctx,
                             &mut self.json_positions_per_path,
-                        );
+                        )?;
                     }
                 }
                 FieldType::IpAddr(_) => {

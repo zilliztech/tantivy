@@ -112,6 +112,10 @@ pub enum TantivyError {
     DeserializeError(DeserializeError),
 }
 
+pub(crate) fn tokenization_error(err: Box<dyn std::error::Error + Send + Sync>) -> TantivyError {
+    TantivyError::InternalError(format!("Tokenization failed: {err}"))
+}
+
 impl From<io::Error> for TantivyError {
     fn from(io_err: io::Error) -> TantivyError {
         TantivyError::IoError(Arc::new(io_err))

@@ -1,6 +1,6 @@
 use aho_corasick::{AhoCorasick, AhoCorasickBuilder, MatchKind};
 
-use super::{Token, TokenFilter, TokenStream, Tokenizer};
+use super::{Token, TokenFilter, TokenStream, TokenStreamResult, Tokenizer};
 
 /// A [`TokenFilter`] which splits compound words into their parts
 /// based on a given dictionary.
@@ -112,6 +112,20 @@ impl<T: Tokenizer> Tokenizer for SplitCompoundWordsFilter<T> {
             cuts: &mut self.cuts,
             parts: &mut self.parts,
         }
+    }
+
+    fn token_stream_v2<'a>(
+        &'a mut self,
+        text: &'a str,
+    ) -> TokenStreamResult<Self::TokenStream<'a>> {
+        self.cuts.clear();
+        self.parts.clear();
+        Ok(SplitCompoundWordsTokenStream {
+            dict: self.dict.clone(),
+            tail: self.inner.token_stream_v2(text)?,
+            cuts: &mut self.cuts,
+            parts: &mut self.parts,
+        })
     }
 }
 

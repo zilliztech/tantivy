@@ -1,9 +1,10 @@
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock};
+
+use once_cell::sync::OnceCell;
 
 use super::AddBatchReceiver;
 use crate::schema::document::Document;
-use crate::TantivyDocument;
+use crate::{TantivyDocument, TantivyError};
 
 #[derive(Clone)]
 pub(crate) struct IndexWriterStatus<D: Document = TantivyDocument> {
@@ -11,9 +12,9 @@ pub(crate) struct IndexWriterStatus<D: Document = TantivyDocument> {
 }
 
 impl<D: Document> IndexWriterStatus<D> {
-    /// Returns true iff the index writer is alive.
-    pub fn is_alive(&self) -> bool {
-        self.inner.as_ref().is_alive()
+    /// Keep the first worker failure until rollback replaces this writer.
+    pub fn failure(&self) -> Option<TantivyError> {
+        self.inner.failure.get().cloned()
     }
 
     /// Returns a copy of the operation receiver.
@@ -37,21 +38,22 @@ impl<D: Document> IndexWriterStatus<D> {
 }
 
 struct Inner<D: Document> {
-    is_alive: AtomicBool,
+    failure: OnceCell<TantivyError>,
     receive_channel: RwLock<Option<AddBatchReceiver<D>>>,
 }
 
 impl<D: Document> Inner<D> {
-    fn is_alive(&self) -> bool {
-        self.is_alive.load(Ordering::Relaxed)
-    }
-
-    fn kill(&self) {
-        self.is_alive.store(false, Ordering::Relaxed);
-        self.receive_channel
+    fn kill(&self, error: TantivyError) {
+        let _ = self.failure.set(error);
+        if let Some(receiver) = self
+            .receive_channel
             .write()
             .expect("This lock should never be poisoned")
-            .take();
+            .take()
+        {
+            // Other workers may still hold receivers. Wake blocked producers now.
+            receiver.close();
+        }
     }
 }
 
@@ -59,7 +61,7 @@ impl<D: Document> From<AddBatchReceiver<D>> for IndexWriterStatus<D> {
     fn from(receiver: AddBatchReceiver<D>) -> Self {
         IndexWriterStatus {
             inner: Arc::new(Inner {
-                is_alive: AtomicBool::new(true),
+                failure: OnceCell::new(),
                 receive_channel: RwLock::new(Some(receiver)),
             }),
         }
@@ -73,6 +75,12 @@ pub(crate) struct IndexWriterBomb<D: Document> {
 }
 
 impl<D: Document> IndexWriterBomb<D> {
+    pub fn fail(mut self, error: TantivyError) {
+        if let Some(inner) = self.inner.take() {
+            inner.kill(error);
+        }
+    }
+
     /// Defuses the bomb.
     ///
     /// This is the only way to drop the bomb without killing
@@ -85,7 +93,9 @@ impl<D: Document> IndexWriterBomb<D> {
 impl<D: Document> Drop for IndexWriterBomb<D> {
     fn drop(&mut self) {
         if let Some(inner) = self.inner.take() {
-            inner.kill();
+            inner.kill(TantivyError::ErrorInThread(
+                "Indexing worker panicked or was cancelled.".to_string(),
+            ));
         }
     }
 }
@@ -108,6 +118,38 @@ mod tests {
         mem::drop(bomb);
         // boom!
         assert!(index_writer_status.operation_receiver().is_none());
+    }
+
+    #[test]
+    fn failure_wakes_blocked_sender_with_another_receiver_alive() {
+        use std::future::Future;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::Arc;
+        use std::task::{Context, Poll, Wake, Waker};
+
+        struct Signal(AtomicBool);
+        impl Wake for Signal {
+            fn wake(self: Arc<Self>) {
+                self.0.store(true, Ordering::SeqCst);
+            }
+        }
+
+        let (tx, rx) = channel::bounded(1);
+        let status: IndexWriterStatus = IndexWriterStatus::from(rx);
+        let other_worker = status.operation_receiver().unwrap();
+        assert!(tx.try_send(Default::default()).is_ok());
+        let mut send = Box::pin(tx.send(Default::default()));
+        let signal = Arc::new(Signal(AtomicBool::new(false)));
+        let waker = Waker::from(signal.clone());
+        let mut cx = Context::from_waker(&waker);
+        assert!(send.as_mut().poll(&mut cx).is_pending());
+
+        status
+            .create_bomb()
+            .fail(crate::TantivyError::InternalError("bad".into()));
+        assert!(signal.0.load(Ordering::SeqCst));
+        assert!(matches!(send.as_mut().poll(&mut cx), Poll::Ready(Err(_))));
+        assert!(other_worker.is_closed());
     }
 
     #[test]
