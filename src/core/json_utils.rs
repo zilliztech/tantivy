@@ -31,9 +31,6 @@ use crate::{DateTime, DocId, Term};
 /// position 1.
 /// As a result, with lemmatization, "The Smiths" will match our object.
 ///
-/// Worse, if a same term appears in the second object, a non increasing value would be pushed
-/// to the position recorder probably provoking a panic.
-///
 /// This problem is solved for regular multivalued object by offsetting the position
 /// of values, with a position gap. Here we would like `The` and `Who` to get indexed at
 /// position 2 and 3 respectively.

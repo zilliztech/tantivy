@@ -248,7 +248,6 @@ impl Recorder for TfAndPositionRecorder {
         while let Some(delta_doc_id) = u32_it.next() {
             let doc_id = prev_doc + delta_doc_id;
             prev_doc = doc_id;
-            let mut prev_position_plus_one = 1u32;
             buffer_positions.clear();
             loop {
                 match u32_it.next() {
@@ -256,11 +255,18 @@ impl Recorder for TfAndPositionRecorder {
                         break;
                     }
                     Some(position_plus_one) => {
-                        let delta_position = position_plus_one - prev_position_plus_one;
-                        buffer_positions.push(delta_position);
-                        prev_position_plus_one = position_plus_one;
+                        buffer_positions.push(position_plus_one - 1);
                     }
                 }
+            }
+            // A tokenizer may go back in the text, for example to emit a word after its parts,
+            // but phrase queries rely on the positions of a term to ascend.
+            buffer_positions.sort_unstable();
+            let mut prev_position = 0u32;
+            for position in buffer_positions.iter_mut() {
+                let delta_position = *position - prev_position;
+                prev_position = *position;
+                *position = delta_position;
             }
             serializer.write_doc(doc_id, buffer_positions.len() as u32, buffer_positions);
         }

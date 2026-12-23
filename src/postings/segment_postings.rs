@@ -254,9 +254,17 @@ impl Postings for SegmentPostings {
             output.resize(prev_len + term_freq as usize, 0u32);
             position_reader.read(read_offset, &mut output[prev_len..]);
             let mut cum = offset;
+            let mut ascending = true;
             for output_mut in output[prev_len..].iter_mut() {
-                cum += *output_mut;
-                *output_mut = cum;
+                let position = cum.wrapping_add(*output_mut);
+                ascending &= cum <= position;
+                cum = position;
+                *output_mut = position;
+            }
+            // Indexes written before positions were sorted keep a step back as a wrapped
+            // difference.
+            if !ascending {
+                output[prev_len..].sort_unstable();
             }
         }
     }
@@ -268,8 +276,10 @@ mod tests {
     use common::HasLen;
 
     use super::SegmentPostings;
+    use crate::directory::OwnedBytes;
     use crate::docset::{DocSet, TERMINATED};
     use crate::fastfield::AliveBitSet;
+    use crate::positions::{PositionReader, PositionSerializer};
     use crate::postings::postings::Postings;
 
     #[test]
@@ -302,5 +312,21 @@ mod tests {
         let all_deleted =
             AliveBitSet::for_test_from_deleted_docs(&[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11], 12);
         assert_eq!(docs.doc_freq_given_deletes(&all_deleted), 0);
+    }
+
+    // Indexes written before positions were sorted keep a step back as a wrapped difference.
+    #[test]
+    fn test_positions_of_an_old_index_ascend() -> crate::Result<()> {
+        let mut buffer = Vec::new();
+        let mut serializer = PositionSerializer::new(&mut buffer);
+        serializer.write_positions_delta(&[2, 0u32.wrapping_sub(2), 1]);
+        serializer.close_term()?;
+        serializer.close()?;
+        let mut postings = SegmentPostings::create_from_docs_and_tfs(&[(0, 3)], None);
+        postings.position_reader = Some(PositionReader::open(OwnedBytes::new(buffer))?);
+        let mut positions = vec![7];
+        postings.append_positions_with_offset(10, &mut positions);
+        assert_eq!(positions, [7, 10, 11, 12]);
+        Ok(())
     }
 }
