@@ -324,9 +324,9 @@ mod tests {
         serializer.close()?;
         let mut postings = SegmentPostings::create_from_docs_and_tfs(&[(0, 3)], None);
         postings.position_reader = Some(PositionReader::open(OwnedBytes::new(buffer))?);
-        let mut positions = vec![7];
+        let mut positions = vec![20];
         postings.append_positions_with_offset(10, &mut positions);
-        assert_eq!(positions, [7, 10, 11, 12]);
+        assert_eq!(positions, [20, 10, 11, 12]);
         Ok(())
     }
 }

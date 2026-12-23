@@ -285,6 +285,8 @@ impl<TPostings: Postings> RepeatedPhraseScorer<TPostings> {
             group
                 .offsets
                 .sort_unstable_by(|left, right| right.cmp(left));
+            // A term that the query holds twice at one offset is a single requirement.
+            group.offsets.dedup();
         }
 
         let postings = postings_with_ids
@@ -591,11 +593,17 @@ mod tests {
                 .enumerate()
                 .map(|(index, &(term, _))| *first_occurrences[term].get_or_insert(index))
                 .collect::<Vec<_>>();
+            // A term that the query holds twice at one offset is a single requirement.
+            let mut requirements = query.clone();
+            requirements.sort_unstable();
+            requirements.dedup();
             for slop in [max_slop.saturating_sub(1), max_slop, max_slop + 1] {
                 let expected = documents
                     .iter()
                     .enumerate()
-                    .filter(|(_, document)| brute_force_phrase_exists(document, &query, slop))
+                    .filter(|(_, document)| {
+                        brute_force_phrase_exists(document, &requirements, slop)
+                    })
                     .map(|(doc, _)| doc as DocId)
                     .collect::<Vec<_>>();
                 let make_scorer = || {
