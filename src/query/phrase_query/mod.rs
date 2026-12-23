@@ -21,8 +21,10 @@ pub(crate) mod tests {
     use super::*;
     use crate::collector::tests::{TEST_COLLECTOR_WITHOUT_SCORE, TEST_COLLECTOR_WITH_SCORE};
     use crate::index::Index;
-    use crate::query::{EnableScoring, QueryParser, Weight};
-    use crate::schema::{Schema, Term, TEXT};
+    use crate::postings::Postings;
+    use crate::query::{EnableScoring, Query, QueryParser, Weight};
+    use crate::schema::{IndexRecordOption, Schema, Term, TEXT};
+    use crate::tokenizer::{PreTokenizedString, Token};
     use crate::{assert_nearly_equals, DocAddress, DocId, IndexWriter, TERMINATED};
 
     pub fn create_index<S: AsRef<str>>(texts: &[S]) -> crate::Result<Index> {
@@ -483,6 +485,58 @@ pub(crate) mod tests {
         assert_eq!(&matching_docs(r#"text2:"the smith""#), &[3u32]);
         assert!(&matching_docs(r#"arr.text:"the smith""#).is_empty());
         assert_eq!(&matching_docs(r#"arr.text:"elliot smith""#), &[2]);
+        Ok(())
+    }
+
+    // A tokenizer may go back in the text, for example to emit a word after its parts.
+    #[test]
+    pub fn test_phrase_query_with_positions_going_back() -> crate::Result<()> {
+        let mut schema_builder = Schema::builder();
+        let text = schema_builder.add_text_field("text", TEXT);
+        let index = Index::create_in_ram(schema_builder.build());
+        let mut index_writer: IndexWriter = index.writer_for_tests()?;
+        let tokens = [("b", 1), ("a", 2), ("a", 0), ("a", 2)].map(|(text, position)| Token {
+            text: text.to_string(),
+            position,
+            ..Default::default()
+        });
+        index_writer.add_document(doc!(text => PreTokenizedString {
+            text: "a b a".to_string(),
+            tokens: tokens.to_vec(),
+        }))?;
+        index_writer.commit()?;
+        let searcher = index.reader()?.searcher();
+        for words in [vec!["a", "b"], vec!["b", "a"], vec!["a", "b", "a"]] {
+            let terms = words.iter().map(|word| Term::from_field_text(text, word));
+            let query = PhraseQuery::new(terms.collect());
+            assert_eq!(query.count(&searcher)?, 1, "{words:?}");
+        }
+        let mut postings = searcher
+            .segment_reader(0)
+            .inverted_index(text)?
+            .read_postings(
+                &Term::from_field_text(text, "a"),
+                IndexRecordOption::WithFreqsAndPositions,
+            )?
+            .unwrap();
+        let mut positions = Vec::new();
+        postings.positions(&mut positions);
+        assert_eq!(positions, [0, 2, 2]);
+        Ok(())
+    }
+
+    // A filter may derive the same token from a word and from a part of that word.
+    #[test]
+    pub fn test_phrase_query_with_a_term_twice_at_one_offset() -> crate::Result<()> {
+        let index = create_index(&["a b", "b a"])?;
+        let text = index.schema().get_field("text").unwrap();
+        let searcher = index.reader()?.searcher();
+        let terms = [(0, "a"), (0, "a"), (1, "b")]
+            .map(|(offset, word)| (offset, Term::from_field_text(text, word)));
+        for slop in [0, 1] {
+            let query = PhraseQuery::new_with_offset_and_slop(terms.to_vec(), slop);
+            assert_eq!(query.count(&searcher)?, 1, "slop {slop}");
+        }
         Ok(())
     }
 }
