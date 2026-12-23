@@ -54,8 +54,7 @@ pub(crate) fn save_metas(metas: &IndexMeta, directory: &dyn Directory) -> crate:
 // The segment update runner is in charge of processing all
 //  of the `SegmentUpdate`s.
 //
-// All this processing happens on a single thread
-// consuming a common queue.
+// The updates of an index are processed one at a time.
 //
 // We voluntarily pass a merge_operation ref to guarantee that
 // the merge_operation is alive during the process
@@ -308,7 +307,11 @@ impl SegmentUpdater {
         let (scheduled_result, sender) = FutureResult::create(
             "A segment_updater future did not succeed. This should never happen.",
         );
-        self.pool.spawn(|| {
+        let running_update = self.index.running_update.clone();
+        self.pool.spawn(move || {
+            // All indexes share the pool, so it does not keep the tasks of one index
+            // apart.
+            let _running = running_update.lock().unwrap();
             let task_result = task();
             let _ = sender.send(task_result);
         });

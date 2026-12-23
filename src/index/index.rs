@@ -3,6 +3,7 @@ use std::fmt;
 #[cfg(feature = "mmap")]
 use std::path::Path;
 use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
 use std::thread::available_parallelism;
 
 use super::segment::Segment;
@@ -31,6 +32,7 @@ fn load_metas(
     inventory: &SegmentMetaInventory,
 ) -> crate::Result<IndexMeta> {
     let meta_data = directory.atomic_read(&META_FILEPATH)?;
+    crate::fail_point!("load_metas#middle");
     let meta_string = String::from_utf8(meta_data).map_err(|_utf8_err| {
         error!("Meta data is not valid utf8.");
         DataCorruption::new(
@@ -272,6 +274,10 @@ pub struct Index {
     tokenizers: TokenizerManager,
     fast_field_tokenizers: TokenizerManager,
     inventory: SegmentMetaInventory,
+    // Held while a segment updater runs a task and while a new writer reads meta.json.
+    // A commit and the end of a merge both read the list of segments and write it to
+    // meta.json, so they must not overlap.
+    pub(crate) running_update: Arc<Mutex<()>>,
 }
 
 impl Index {
@@ -391,6 +397,7 @@ impl Index {
             fast_field_tokenizers: TokenizerManager::default(),
             executor: Executor::single_thread(),
             inventory,
+            running_update: Default::default(),
         }
     }
 

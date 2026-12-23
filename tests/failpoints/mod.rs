@@ -1,6 +1,11 @@
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc;
+use std::thread;
+use std::time::Duration;
 
 use tantivy::directory::{Directory, ManagedDirectory, RamDirectory, TerminatingWrite};
+use tantivy::merge_policy::NoMergePolicy;
 use tantivy::schema::{Schema, TEXT};
 use tantivy::{doc, Index, IndexWriter, Term};
 
@@ -121,4 +126,55 @@ fn test_fail_on_commit_segment() -> tantivy::Result<()> {
     }
     assert!(index_writer.commit().is_err());
     Ok(())
+}
+
+// A commit and the end of a merge both read the list of segments and write it to
+// meta.json. If they overlap, the merge can write a list without the segments
+// that the commit has just added.
+fn commit_during_end_of_merge(rollback: bool) -> tantivy::Result<()> {
+    let _fail_scenario_guard = fail::FailScenario::setup();
+    let mut schema_builder = Schema::builder();
+    let text_field = schema_builder.add_text_field("text", TEXT);
+    let index = Index::create_in_ram(schema_builder.build());
+    let mut index_writer: IndexWriter = index.writer_with_num_threads(1, 15_000_000)?;
+    index_writer.set_merge_policy(Box::new(NoMergePolicy));
+    for _ in 0..2 {
+        index_writer.add_document(doc!(text_field => "a"))?;
+        index_writer.commit()?;
+    }
+
+    // Hold the merge up between the two steps, long enough for a commit that does
+    // not wait for it to finish.
+    let (reached, merge_reached) = mpsc::sync_channel(1);
+    let is_merge = AtomicBool::new(true);
+    fail::cfg_callback("save_metas", move || {
+        if is_merge.swap(false, Ordering::SeqCst) {
+            reached.send(()).unwrap();
+            thread::sleep(Duration::from_millis(500));
+        }
+    })
+    .unwrap();
+    let merge = index_writer.merge(&index.searchable_segment_ids()?);
+    merge_reached.recv_timeout(Duration::from_secs(60)).unwrap();
+    if rollback {
+        // The merge must not end while the new writer reads the list of segments.
+        fail::cfg("load_metas#middle", "1*off->1*sleep(1000)->off").unwrap();
+        index_writer.rollback()?;
+    }
+    index_writer.add_document(doc!(text_field => "a"))?;
+    index_writer.commit()?;
+    merge.wait()?;
+
+    assert_eq!(index.reader()?.searcher().num_docs(), 3);
+    Ok(())
+}
+
+#[test]
+fn test_commit_during_end_of_merge() -> tantivy::Result<()> {
+    commit_during_end_of_merge(false)
+}
+
+#[test]
+fn test_rollback_during_end_of_merge() -> tantivy::Result<()> {
+    commit_during_end_of_merge(true)
 }
