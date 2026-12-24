@@ -37,6 +37,7 @@ impl SegmentMetaInventory {
         let inner = InnerSegmentMeta {
             segment_id,
             max_doc,
+            doc_count: None,
             include_temp_doc_store: Arc::new(AtomicBool::new(true)),
             deletes: None,
         };
@@ -157,7 +158,9 @@ impl SegmentMeta {
 
     /// Return the number of documents in the segment.
     pub fn num_docs(&self) -> u32 {
-        self.max_doc() - self.num_deleted_docs()
+        self.tracked
+            .doc_count
+            .unwrap_or(self.max_doc() - self.num_deleted_docs())
     }
 
     /// Returns the `Opstamp` of the last delete operation
@@ -182,8 +185,18 @@ impl SegmentMeta {
         let tracked = self.tracked.map(move |inner_meta| InnerSegmentMeta {
             segment_id: inner_meta.segment_id,
             max_doc,
+            doc_count: None,
             deletes: None,
             include_temp_doc_store: Arc::new(AtomicBool::new(true)),
+        });
+        SegmentMeta { tracked }
+    }
+
+    /// Sets the number of documents. It is below `max_doc` if user-specified ids leave gaps.
+    pub(crate) fn with_doc_count(self, doc_count: u32) -> SegmentMeta {
+        let tracked = self.tracked.map(move |inner_meta| InnerSegmentMeta {
+            doc_count: Some(doc_count),
+            ..inner_meta.clone()
         });
         SegmentMeta { tracked }
     }
@@ -202,6 +215,7 @@ impl SegmentMeta {
         let tracked = self.tracked.map(move |inner_meta| InnerSegmentMeta {
             segment_id: inner_meta.segment_id,
             max_doc: inner_meta.max_doc,
+            doc_count: None,
             include_temp_doc_store: Arc::new(AtomicBool::new(true)),
             deletes: Some(delete_meta),
         });
@@ -213,6 +227,10 @@ impl SegmentMeta {
 struct InnerSegmentMeta {
     segment_id: SegmentId,
     max_doc: u32,
+    /// The number of documents while it is known: it is not written to `meta.json`, and a
+    /// delete can also match ids that no document has.
+    #[serde(skip)]
+    doc_count: Option<u32>,
     deletes: Option<DeleteMeta>,
     /// If you want to avoid the SegmentComponent::TempStore file to be covered by
     /// garbage collection and deleted, set this to true. This is used during merge.

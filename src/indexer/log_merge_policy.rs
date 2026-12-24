@@ -95,7 +95,7 @@ impl MergePolicy for LogMergePolicy {
         let size_sorted_segments = segments
             .iter()
             .filter(|seg| seg.num_docs() <= (self.max_docs_before_merge as u32))
-            .sorted_by_key(|seg| std::cmp::Reverse(seg.max_doc()))
+            .sorted_by_key(|seg| std::cmp::Reverse(seg.num_docs()))
             .collect::<Vec<&SegmentMeta>>();
 
         if size_sorted_segments.is_empty() {

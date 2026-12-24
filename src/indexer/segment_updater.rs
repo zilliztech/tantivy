@@ -118,11 +118,13 @@ async fn merge(
     // ... we just serialize this index merger in our new segment to merge the segments.
     let segment_serializer = SegmentSerializer::for_segment(merged_segment.clone())?;
 
-    let num_docs = merger.write(segment_serializer).await?;
+    let max_doc = merger.write(segment_serializer).await?;
 
     let merged_segment_id = merged_segment.id();
 
-    let segment_meta = index.new_segment_meta(merged_segment_id, num_docs);
+    let segment_meta = index
+        .new_segment_meta(merged_segment_id, max_doc)
+        .with_doc_count(num_docs.min(u64::from(max_doc)) as u32);
     Ok(Some(SegmentEntry::new(segment_meta, delete_cursor, None)))
 }
 
