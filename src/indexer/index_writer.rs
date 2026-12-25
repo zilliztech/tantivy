@@ -377,6 +377,8 @@ impl<D: Document> IndexWriter<D> {
 
         let delete_queue = DeleteQueue::new();
 
+        // After a rollback, a merge of the old writer may still write meta.json.
+        let _running = index.running_update.lock().unwrap();
         let current_opstamp = index.load_metas()?.opstamp;
 
         let stamper = Stamper::new(current_opstamp);
