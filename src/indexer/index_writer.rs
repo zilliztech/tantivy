@@ -250,6 +250,7 @@ async fn index_documents<D: Document>(
     // this is ensured by the call to peek before starting
     // the worker thread.
     assert!(max_doc > 0);
+    let doc_count = segment_writer.num_docs;
 
     let doc_opstamps: Vec<Opstamp> = segment_writer.finalize().await?;
 
@@ -257,7 +258,10 @@ async fn index_documents<D: Document>(
 
     let alive_bitset_opt = apply_deletes(&segment_with_max_doc, &mut delete_cursor, &doc_opstamps)?;
 
-    let meta = segment_with_max_doc.meta().clone();
+    let mut meta = segment_with_max_doc.meta().clone();
+    if segment_with_max_doc.schema().user_specified_doc_id() && alive_bitset_opt.is_none() {
+        meta = meta.with_doc_count(doc_count);
+    }
     meta.untrack_temp_docstore();
     // update segment_updater inventory to remove tempstore
     let segment_entry = SegmentEntry::new(meta, delete_cursor, alive_bitset_opt);
@@ -1001,7 +1005,7 @@ mod tests {
     use crate::error::*;
     use crate::indexer::index_writer::{SingletonIndexWriterOptions, MEMORY_BUDGET_NUM_BYTES_MIN};
     use crate::indexer::{IndexWriterOptions, NoMergePolicy};
-    use crate::query::{QueryParser, TermQuery};
+    use crate::query::{AllQuery, BooleanQuery, Occur, Query, QueryParser, TermQuery};
     use crate::schema::{
         self, Facet, FacetOptions, IndexRecordOption, IpAddrOptions, JsonObjectOptions,
         NumericOptions, Schema, TextFieldIndexing, TextOptions, Value, FAST, INDEXED, STORED,
@@ -1222,6 +1226,8 @@ mod tests {
             index_writer.add_document(doc!(text_field=>"b"))?;
             index_writer.add_document(doc!(text_field=>"c"))?;
             index_writer.commit()?;
+            let meta = &index.searchable_segment_metas()?[0];
+            assert!(serde_json::to_value(meta)?.get("doc_count").is_none());
             reader.reload()?;
             assert_eq!(num_docs_containing("a"), 0);
             assert_eq!(num_docs_containing("b"), 1);
@@ -2840,5 +2846,154 @@ mod tests {
         }
 
         assert_eq!(count, sum as usize);
+    }
+
+    #[test]
+    fn test_sparse_doc_count_survives_rollback_and_merge() -> crate::Result<()> {
+        let mut builder = Schema::builder();
+        let text = builder.add_text_field("text", TEXT_WITH_DOC_ID);
+        builder.enable_user_specified_doc_id();
+        let index = Index::create_in_ram(builder.build());
+        let mut writer = index.writer_for_tests()?;
+        for id in [5, 1_000] {
+            writer.add_document_with_doc_id(id, doc!(text => "keep"))?;
+            writer.commit()?;
+        }
+        writer.rollback()?;
+        let (committed, _) = writer.segment_updater.get_mergeable_segments();
+        assert_eq!(committed.len(), 2);
+        assert!(committed.iter().all(|meta| meta.num_docs() == 1));
+
+        writer.merge(&index.searchable_segment_ids()?).wait()?;
+        writer.wait_merging_threads()?;
+        let metas = index.searchable_segment_metas()?;
+        assert_eq!(metas.len(), 1);
+        assert_eq!(metas[0].max_doc(), 1_001);
+        assert_eq!(metas[0].num_docs(), 2);
+        let keep = TermQuery::new(
+            Term::from_field_text(text, "keep"),
+            IndexRecordOption::Basic,
+        );
+        let docs = index.reader()?.searcher().search(&keep, &DocSetCollector)?;
+        assert_eq!(
+            docs,
+            HashSet::from([DocAddress::new(0, 5), DocAddress::new(0, 1_000)])
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn test_merge_with_legacy_segment_keeps_doc_count_unknown() -> crate::Result<()> {
+        let mut builder = Schema::builder();
+        let text = builder.add_text_field("text", TEXT_WITH_DOC_ID);
+        builder.enable_user_specified_doc_id();
+        let index = Index::create_in_ram(builder.build());
+        let mut writer = index.writer_for_tests()?;
+        writer.add_document_with_doc_id(5, doc!(text => "a"))?;
+        writer.commit()?;
+        writer.wait_merging_threads()?;
+
+        // Simulate a segment written before doc_count was stored in meta.json.
+        let mut meta = index.load_metas()?;
+        let id = meta.segments[0].id();
+        meta.segments[0] = index.new_segment_meta(id, 6);
+        crate::indexer::segment_updater::save_metas(&meta, index.directory())?;
+        assert_eq!(index.searchable_segment_metas()?[0].num_docs(), 6);
+
+        let mut writer = index.writer_for_tests()?;
+        writer.add_document_with_doc_id(1_000, doc!(text => "b"))?;
+        writer.commit()?;
+        writer.merge(&index.searchable_segment_ids()?).wait()?;
+        writer.wait_merging_threads()?;
+        let metas = index.searchable_segment_metas()?;
+        assert_eq!(metas.len(), 1);
+        assert_eq!(metas[0].num_docs(), 1_001);
+        assert!(serde_json::to_value(&metas[0])?.get("doc_count").is_none());
+        Ok(())
+    }
+
+    // A delete query can match ids that no document has.
+    #[test]
+    fn test_delete_query_matching_gaps_of_user_specified_doc_ids() {
+        let mut builder = schema::SchemaBuilder::new();
+        let text = builder.add_text_field("text", TEXT_WITH_DOC_ID);
+        builder.enable_user_specified_doc_id();
+        let index = Index::create_in_ram(builder.build());
+        let mut writer: IndexWriter = index
+            .writer_with_num_threads(1, MEMORY_BUDGET_NUM_BYTES_MIN)
+            .unwrap();
+        writer
+            .add_document_with_doc_id(5, doc!(text => "keep"))
+            .unwrap();
+        writer
+            .add_document_with_doc_id(1_000, doc!(text => "drop"))
+            .unwrap();
+        writer.commit().unwrap();
+
+        let keep = TermQuery::new(
+            Term::from_field_text(text, "keep"),
+            IndexRecordOption::Basic,
+        );
+        let all_others = BooleanQuery::new(vec![
+            (Occur::Must, Box::new(AllQuery) as Box<dyn Query>),
+            (Occur::MustNot, Box::new(keep.clone())),
+        ]);
+        writer.delete_query(Box::new(all_others)).unwrap();
+        writer.commit().unwrap();
+        writer.wait_merging_threads().unwrap();
+
+        let metas = index.searchable_segment_metas().unwrap();
+        assert_eq!(metas.len(), 1);
+        assert!(serde_json::to_value(&metas[0])
+            .unwrap()
+            .get("doc_count")
+            .is_none());
+        let searcher = index.reader().unwrap().searcher();
+        let docs = searcher.search(&keep, &DocSetCollector).unwrap();
+        assert_eq!(docs, HashSet::from([DocAddress::new(0, 5)]));
+    }
+
+    // User-specified ids say where a segment ends, not how many documents it holds. A segment
+    // with one document must not count as large as all segments before it.
+    #[test]
+    fn test_small_commits_do_not_rewrite_a_large_segment_with_user_specified_doc_id() {
+        let mut builder = schema::SchemaBuilder::new();
+        let text = builder.add_text_field("text", TEXT_WITH_DOC_ID);
+        builder.enable_user_specified_doc_id();
+        let index = Index::create_in_ram(builder.build());
+        let mut writer = index
+            .writer_with_num_threads(1, MEMORY_BUDGET_NUM_BYTES_MIN)
+            .unwrap();
+        // LogMergePolicy treats all segments with less than 10,000 documents alike.
+        let large = 20_000;
+        for doc_id in 0..large {
+            writer
+                .add_document_with_doc_id(doc_id, doc!(text => "a"))
+                .unwrap();
+        }
+        writer.commit().unwrap();
+        let large_segment = index.searchable_segment_ids().unwrap();
+        assert_eq!(large_segment.len(), 1);
+
+        for doc_id in large..large + 30 {
+            writer
+                .add_document_with_doc_id(doc_id, doc!(text => "a"))
+                .unwrap();
+            writer.commit().unwrap();
+            if doc_id == large + 6 {
+                // Reload the seven small segments just before the default merge threshold.
+                writer.rollback().unwrap();
+            }
+        }
+        writer.wait_merging_threads().unwrap();
+
+        let segments = index.searchable_segment_ids().unwrap();
+        assert!(segments.contains(&large_segment[0]));
+        // The small ones are still merged with each other.
+        assert!(segments.len() < 20, "{} segments", segments.len());
+        let searcher = index.reader().unwrap().searcher();
+        let term_query = TermQuery::new(Term::from_field_text(text, "a"), IndexRecordOption::Basic);
+        let docs = searcher.search(&term_query, &DocSetCollector).unwrap();
+        assert_eq!(docs.len(), large as usize + 30);
     }
 }

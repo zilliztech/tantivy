@@ -146,86 +146,57 @@ fn extract_fast_field_required_columns(schema: &Schema) -> Vec<(String, ColumnTy
         .collect()
 }
 
-struct SegmentDocIdMapper<'a> {
-    identity_mapping: bool,
-    doc_id_mapping: &'a [Option<DocId>],
+enum SegmentDocIdMapper<'a> {
+    Preserve(Option<&'a AliveBitSet>),
+    Remap(&'a [Option<DocId>]),
 }
 
 impl SegmentDocIdMapper<'_> {
     #[inline]
     fn remapped_doc_id(&self, old_doc_id: DocId) -> Option<DocId> {
-        if self.identity_mapping {
-            return Some(old_doc_id);
+        match self {
+            Self::Preserve(Some(alive)) => alive.is_alive(old_doc_id).then_some(old_doc_id),
+            Self::Preserve(None) => Some(old_doc_id),
+            Self::Remap(mapping) => mapping[old_doc_id as usize],
         }
-        self.doc_id_mapping[old_doc_id as usize]
     }
 }
 
-struct DocIdMapper {
-    identity_mapping: bool,
-    merged_doc_id_map: Vec<Vec<Option<DocId>>>,
+enum DocIdMapper<'a> {
+    Preserve(&'a [SegmentReader]),
+    Remap(Vec<Vec<Option<DocId>>>),
 }
 
-impl DocIdMapper {
+impl<'a> DocIdMapper<'a> {
     fn new(
-        readers: &[SegmentReader],
+        readers: &'a [SegmentReader],
         user_specified_doc_id: bool,
         doc_id_mapping: &SegmentDocIdMapping,
     ) -> Self {
-        if !user_specified_doc_id {
-            let mut merged_doc_id_map: Vec<Vec<Option<DocId>>> = readers
-                .iter()
-                .map(|reader| {
-                    let mut segment_local_map = vec![];
-                    segment_local_map.resize(reader.max_doc() as usize, None);
-                    segment_local_map
-                })
-                .collect();
-            for (new_doc_id, old_doc_addr) in doc_id_mapping.iter_old_doc_addrs().enumerate() {
-                let segment_map = &mut merged_doc_id_map[old_doc_addr.segment_ord as usize];
-                segment_map[old_doc_addr.doc_id as usize] = Some(new_doc_id as DocId);
-            }
-
-            Self {
-                identity_mapping: false,
-                merged_doc_id_map,
-            }
-        } else if doc_id_mapping.has_deletes() {
-            // todo: it can be optimized
-            let mut merged_doc_id_map: Vec<Vec<Option<DocId>>> = readers
-                .iter()
-                .map(|reader| {
-                    let mut segment_local_map = vec![];
-                    segment_local_map.resize(reader.max_doc() as usize, None);
-                    segment_local_map
-                })
-                .collect();
-            for old_doc_addr in doc_id_mapping.iter_old_doc_addrs() {
-                let segment_map = &mut merged_doc_id_map[old_doc_addr.segment_ord as usize];
-                segment_map[old_doc_addr.doc_id as usize] = Some(old_doc_addr.doc_id as DocId);
-            }
-
-            Self {
-                identity_mapping: false,
-                merged_doc_id_map,
-            }
-        } else {
-            Self {
-                identity_mapping: true,
-                merged_doc_id_map: vec![],
-            }
+        if user_specified_doc_id {
+            // IDs stay unchanged. Check the reader's combined delete/filter
+            // bitset only for IDs actually encountered in the postings.
+            return Self::Preserve(readers);
         }
+
+        let mut mapping: Vec<Vec<Option<DocId>>> = readers
+            .iter()
+            .map(|reader| vec![None; reader.max_doc() as usize])
+            .collect();
+        for (new_doc_id, old_doc_addr) in doc_id_mapping.iter_old_doc_addrs().enumerate() {
+            let segment_map = &mut mapping[old_doc_addr.segment_ord as usize];
+            segment_map[old_doc_addr.doc_id as usize] = Some(new_doc_id as DocId);
+        }
+        Self::Remap(mapping)
     }
 
     #[inline]
-    fn segment_doc_id_mapper(&self, seg_ord: usize) -> SegmentDocIdMapper {
-        SegmentDocIdMapper {
-            identity_mapping: self.identity_mapping,
-            doc_id_mapping: if self.identity_mapping {
-                &[]
-            } else {
-                &self.merged_doc_id_map[seg_ord]
-            },
+    fn segment_doc_id_mapper(&self, seg_ord: usize) -> SegmentDocIdMapper<'_> {
+        match self {
+            Self::Preserve(readers) => {
+                SegmentDocIdMapper::Preserve(readers[seg_ord].alive_bitset())
+            }
+            Self::Remap(mapping) => SegmentDocIdMapper::Remap(&mapping[seg_ord]),
         }
     }
 }
@@ -296,7 +267,7 @@ fn serialize_merged_terms_for_user_id(
     segment_postings_containing_the_term: &mut Vec<(usize, SegmentPostings)>,
     positions_buffer: &mut Vec<u32>,
     delta_computer: &mut DeltaComputer,
-    doc_id_mapper: &DocIdMapper,
+    doc_id_mapper: &DocIdMapper<'_>,
 ) -> crate::Result<()> {
     field_serializer.new_term(term_bytes, total_doc_freq, has_term_freq)?;
 
@@ -346,7 +317,7 @@ fn serialize_merged_terms_for_default_id(
     segment_postings_containing_the_term: &mut Vec<(usize, SegmentPostings)>,
     positions_buffer: &mut Vec<u32>,
     delta_computer: &mut DeltaComputer,
-    doc_id_mapper: &DocIdMapper,
+    doc_id_mapper: &DocIdMapper<'_>,
 ) -> crate::Result<()> {
     field_serializer.new_term(term_bytes, total_doc_freq, has_term_freq)?;
 
@@ -448,6 +419,10 @@ impl IndexMerger {
         doc_id_mapping: &SegmentDocIdMapping,
     ) -> crate::Result<()> {
         let fields = FieldNormsWriter::fields_with_fieldnorm(&self.schema);
+        if fields.is_empty() {
+            fieldnorms_serializer.close()?;
+            return Ok(());
+        }
         let mut fieldnorms_data = Vec::with_capacity(self.max_doc as usize);
         for field in fields {
             fieldnorms_data.clear();
@@ -489,9 +464,18 @@ impl IndexMerger {
         Ok(())
     }
 
-    /// Creates a mapping if the segments are stacked. this is helpful to merge codelines between
-    /// index sorting and the others
+    /// Build a row mapping only for segments whose documents will be renumbered.
     pub(crate) fn get_doc_id_from_concatenated_data(&self) -> crate::Result<SegmentDocIdMapping> {
+        if self.schema.user_specified_doc_id() {
+            // These schemas have no fast fields, stored fields or fieldnorms.
+            // The empty columnar output needs no row mapping, even with deletes.
+            return Ok(SegmentDocIdMapping::new(
+                Vec::new(),
+                MappingType::Stacked,
+                Vec::new(),
+            ));
+        }
+
         let total_num_new_docs = self
             .readers
             .iter()
@@ -530,7 +514,6 @@ impl IndexMerger {
             mapping,
             mapping_type,
             alive_bitsets,
-            has_deletes,
         ))
     }
 
@@ -755,7 +738,7 @@ impl IndexMerger {
     /// to the `SegmentSerializer`.
     ///
     /// # Returns
-    /// The number of documents in the resulting segment.
+    /// The output `max_doc`, which can include gaps between user-specified IDs.
     pub async fn write(&self, mut serializer: SegmentSerializer) -> crate::Result<u32> {
         let doc_id_mapping = self.get_doc_id_from_concatenated_data()?;
         debug!("write-fieldnorms");
@@ -1812,6 +1795,52 @@ mod tests {
         // this is the first time I write a unit test for a constant.
         assert!(((super::MAX_DOC_LIMIT - 1) as i32) >= 0);
         assert!((super::MAX_DOC_LIMIT as i32) < 0);
+    }
+
+    #[test]
+    fn test_sparse_merge_skips_dense_addresses_and_filters_deleted_postings() -> crate::Result<()> {
+        let mut builder = schema::SchemaBuilder::new();
+        let text = builder.add_text_field("text", TEXT_WITH_DOC_ID);
+        builder.enable_user_specified_doc_id();
+        let index = Index::create_in_ram(builder.build());
+        let mut writer = index.writer_for_tests()?;
+        for (id, value) in [
+            (5, "common drop"),
+            (10, "common"),
+            (30_000, "common drop"),
+            (50_000, "common"),
+        ] {
+            writer.add_document_with_doc_id(id, doc!(text => value))?;
+        }
+        writer.commit()?;
+        writer.add_document_with_doc_id(100_000, doc!(text => "common"))?;
+        writer.commit()?;
+
+        let check_mapping = || -> crate::Result<()> {
+            let merger = super::IndexMerger::open(index.schema(), &index.searchable_segments()?)?;
+            let mapping = merger.get_doc_id_from_concatenated_data()?;
+            assert_eq!(mapping.new_doc_id_to_old_doc_addr.capacity(), 0);
+            Ok(())
+        };
+        check_mapping()?;
+        writer.delete_term(Term::from_field_text(text, "drop"));
+        writer.commit()?;
+        check_mapping()?;
+        writer.merge(&index.searchable_segment_ids()?).wait()?;
+        writer.wait_merging_threads()?;
+
+        let query = TermQuery::new(
+            Term::from_field_text(text, "common"),
+            IndexRecordOption::Basic,
+        );
+        let docs = index
+            .reader()?
+            .searcher()
+            .search(&query, &DocSetCollector)?;
+        let mut ids = docs.into_iter().map(|addr| addr.doc_id).collect::<Vec<_>>();
+        ids.sort_unstable();
+        assert_eq!(ids, [10, 50_000, 100_000]);
+        Ok(())
     }
 
     #[test]

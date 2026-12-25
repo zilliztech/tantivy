@@ -37,6 +37,7 @@ impl SegmentMetaInventory {
         let inner = InnerSegmentMeta {
             segment_id,
             max_doc,
+            doc_count: None,
             include_temp_doc_store: Arc::new(AtomicBool::new(true)),
             deletes: None,
         };
@@ -146,18 +147,21 @@ impl SegmentMeta {
         PathBuf::from(path)
     }
 
-    /// Return the highest doc id + 1
-    ///
-    /// If there are no deletes, then num_docs = max_docs
-    /// and all the doc ids contains in this segment
-    /// are exactly (0..max_doc).
+    /// Return the highest doc id + 1. User-specified ids may leave gaps.
     pub fn max_doc(&self) -> u32 {
         self.tracked.max_doc
     }
 
-    /// Return the number of documents in the segment.
+    /// Return the document count. For older segments or after deletes, the
+    /// fallback can include gaps between user-specified ids.
     pub fn num_docs(&self) -> u32 {
-        self.max_doc() - self.num_deleted_docs()
+        self.known_doc_count()
+            .unwrap_or_else(|| self.max_doc() - self.num_deleted_docs())
+    }
+
+    /// Only exact counts can be carried forward through a merge.
+    pub(crate) fn known_doc_count(&self) -> Option<u32> {
+        self.tracked.doc_count
     }
 
     /// Returns the `Opstamp` of the last delete operation
@@ -182,8 +186,18 @@ impl SegmentMeta {
         let tracked = self.tracked.map(move |inner_meta| InnerSegmentMeta {
             segment_id: inner_meta.segment_id,
             max_doc,
+            doc_count: None,
             deletes: None,
             include_temp_doc_store: Arc::new(AtomicBool::new(true)),
+        });
+        SegmentMeta { tracked }
+    }
+
+    /// Sets the number of documents. It is below `max_doc` if user-specified ids leave gaps.
+    pub(crate) fn with_doc_count(self, doc_count: u32) -> SegmentMeta {
+        let tracked = self.tracked.map(move |inner_meta| InnerSegmentMeta {
+            doc_count: Some(doc_count),
+            ..inner_meta.clone()
         });
         SegmentMeta { tracked }
     }
@@ -202,6 +216,7 @@ impl SegmentMeta {
         let tracked = self.tracked.map(move |inner_meta| InnerSegmentMeta {
             segment_id: inner_meta.segment_id,
             max_doc: inner_meta.max_doc,
+            doc_count: None,
             include_temp_doc_store: Arc::new(AtomicBool::new(true)),
             deletes: Some(delete_meta),
         });
@@ -213,6 +228,10 @@ impl SegmentMeta {
 struct InnerSegmentMeta {
     segment_id: SegmentId,
     max_doc: u32,
+    /// Exact count for user-specified ids. Older segments have no count, and
+    /// a delete can match unused ids, so it invalidates the count.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    doc_count: Option<u32>,
     deletes: Option<DeleteMeta>,
     /// If you want to avoid the SegmentComponent::TempStore file to be covered by
     /// garbage collection and deleted, set this to true. This is used during merge.
@@ -225,7 +244,11 @@ fn default_temp_store() -> Arc<AtomicBool> {
 }
 
 impl InnerSegmentMeta {
-    pub fn track(self, inventory: &SegmentMetaInventory) -> SegmentMeta {
+    pub fn track(mut self, inventory: &SegmentMetaInventory) -> SegmentMeta {
+        // An invalid count of zero would cause the segment manager to drop a live segment.
+        if self.deletes.is_some() || self.doc_count.is_some_and(|n| n == 0 || n > self.max_doc) {
+            self.doc_count = None;
+        }
         SegmentMeta {
             tracked: inventory.inventory.track(self),
         }
@@ -394,6 +417,20 @@ mod tests {
     #[cfg(feature = "zstd-compression")]
     use crate::store::ZstdCompressor;
     use crate::IndexSettings;
+
+    #[test]
+    fn test_invalid_doc_count_falls_back_to_max_doc() {
+        let inventory = super::SegmentMetaInventory::default();
+        let meta = inventory.new_segment_meta(super::SegmentId::generate_random(), 10);
+        let mut json = serde_json::to_value(meta).unwrap();
+        for count in [0, 11] {
+            json["doc_count"] = count.into();
+            let inner: super::InnerSegmentMeta = serde_json::from_value(json.clone()).unwrap();
+            let restored = inner.track(&inventory);
+            assert_eq!(restored.known_doc_count(), None);
+            assert_eq!(restored.num_docs(), 10);
+        }
+    }
 
     #[test]
     fn test_serialize_metas() {
