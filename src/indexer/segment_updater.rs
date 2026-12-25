@@ -119,21 +119,26 @@ async fn merge(
 
     let max_doc = merger.write(segment_serializer).await?;
 
-    let merged_segment_id = merged_segment.id();
-
-    // Deletes above may have invalidated a count. Never persist a fallback
-    // estimate from a legacy or deleted segment as an exact count.
-    let doc_count = segment_entries.iter().try_fold(0u32, |total, entry| {
-        total.checked_add(entry.meta().known_doc_count()?)
-    });
-    let mut segment_meta = index.new_segment_meta(merged_segment_id, max_doc);
-    if let Some(count) = doc_count.filter(|&n| n <= max_doc) {
-        segment_meta = segment_meta.with_doc_count(count);
-    }
+    let segment_meta = index.new_segment_meta(merged_segment.id(), max_doc);
+    let segment_meta = with_merged_doc_count(segment_meta, &segments);
     Ok(Some(SegmentEntry::new(segment_meta, delete_cursor, None)))
 }
 
+// Only use this after applying deletes and when no external filter removed
+// documents. Never persist a legacy or deleted segment's fallback estimate.
+fn with_merged_doc_count(meta: SegmentMeta, segments: &[Segment]) -> SegmentMeta {
+    let count = segments.iter().try_fold(0u32, |total, segment| {
+        total.checked_add(segment.meta().known_doc_count()?)
+    });
+    match count {
+        Some(n) if n > 0 && n <= meta.max_doc() => meta.with_doc_count(n),
+        _ => meta,
+    }
+}
+
 /// Advanced: Merges a list of segments from different indices in a new index.
+///
+/// User-specified document IDs must be unique across all input indices.
 ///
 /// Returns `TantivyError` if the indices list is empty or their
 /// schemas don't match.
@@ -180,6 +185,7 @@ pub async fn merge_indices<T: Into<Box<dyn Directory>>>(
 
 /// Advanced: Merges a list of segments from different indices in a new index.
 /// Additional you can provide a delete bitset for each segment to ignore doc_ids.
+/// User-specified document IDs must be unique across the retained documents.
 ///
 /// Returns `TantivyError` if the indices list is empty or their
 /// schemas don't match.
@@ -224,12 +230,17 @@ pub async fn merge_filtered_segments<T: Into<Box<dyn Directory>>>(
     )?;
     let merged_segment = merged_index.new_segment();
     let merged_segment_id = merged_segment.id();
+    let unfiltered =
+        filter_doc_ids.len() == segments.len() && filter_doc_ids.iter().all(Option::is_none);
     let merger: IndexMerger =
         IndexMerger::open_with_custom_alive_set(merged_index.schema(), segments, filter_doc_ids)?;
     let segment_serializer = SegmentSerializer::for_segment(merged_segment)?;
-    let num_docs = merger.write(segment_serializer).await?;
+    let max_doc = merger.write(segment_serializer).await?;
 
-    let segment_meta = merged_index.new_segment_meta(merged_segment_id, num_docs);
+    let mut segment_meta = merged_index.new_segment_meta(merged_segment_id, max_doc);
+    if unfiltered {
+        segment_meta = with_merged_doc_count(segment_meta, segments);
+    }
 
     let stats = format!(
         "Segments Merge: [{}]",
@@ -869,6 +880,53 @@ mod tests {
         let segment_metas = segments[0].meta();
         assert_eq!(segment_metas.num_deleted_docs(), 0);
         assert_eq!(segment_metas.num_docs(), 6600);
+        Ok(())
+    }
+
+    #[test]
+    fn test_merge_indices_with_sparse_doc_ids() -> crate::Result<()> {
+        let mut builder = Schema::builder();
+        let text = builder.add_text_field("text", TEXT_WITH_DOC_ID);
+        builder.enable_user_specified_doc_id();
+        let schema = builder.build();
+        let mut indices = Vec::new();
+        for id in [5, 1_000] {
+            let index = Index::create_in_ram(schema.clone());
+            let mut writer = index.writer_for_tests()?;
+            writer.add_document_with_doc_id(id, doc!(text => "common"))?;
+            writer.commit()?;
+            writer.wait_merging_threads()?;
+            indices.push(index);
+        }
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let merged = runtime.block_on(merge_indices(&indices, RamDirectory::default()))?;
+        let meta = &merged.searchable_segment_metas()?[0];
+        assert_eq!(meta.max_doc(), 1_001);
+        assert_eq!(meta.num_docs(), 2);
+
+        let filter = AliveBitSet::for_test_from_deleted_docs(&[5], 1_001);
+        let filtered = runtime.block_on(merge_filtered_segments(
+            &merged.searchable_segments()?,
+            merged.settings().clone(),
+            vec![Some(filter)],
+            RamDirectory::default(),
+        ))?;
+        assert_eq!(
+            filtered.searchable_segment_metas()?[0].known_doc_count(),
+            None
+        );
+        let query = crate::query::TermQuery::new(
+            Term::from_field_text(text, "common"),
+            IndexRecordOption::Basic,
+        );
+        let hits = filtered
+            .reader()?
+            .searcher()
+            .search(&query, &crate::collector::DocSetCollector)?;
+        assert_eq!(
+            hits.into_iter().collect::<Vec<_>>(),
+            [DocAddress::new(0, 1_000)]
+        );
         Ok(())
     }
 
