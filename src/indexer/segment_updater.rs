@@ -88,11 +88,10 @@ async fn merge(
     mut segment_entries: Vec<SegmentEntry>,
     target_opstamp: Opstamp,
 ) -> crate::Result<Option<SegmentEntry>> {
-    let num_docs = segment_entries
+    if segment_entries
         .iter()
-        .map(|segment| segment.meta().num_docs() as u64)
-        .sum::<u64>();
-    if num_docs == 0 {
+        .all(|entry| entry.meta().num_docs() == 0)
+    {
         return Ok(None);
     }
 
@@ -122,9 +121,15 @@ async fn merge(
 
     let merged_segment_id = merged_segment.id();
 
-    let segment_meta = index
-        .new_segment_meta(merged_segment_id, max_doc)
-        .with_doc_count(num_docs.min(u64::from(max_doc)) as u32);
+    // Deletes above may have invalidated a count. Never persist a fallback
+    // estimate from a legacy or deleted segment as an exact count.
+    let doc_count = segment_entries.iter().try_fold(0u32, |total, entry| {
+        total.checked_add(entry.meta().known_doc_count()?)
+    });
+    let mut segment_meta = index.new_segment_meta(merged_segment_id, max_doc);
+    if let Some(count) = doc_count.filter(|&n| n <= max_doc) {
+        segment_meta = segment_meta.with_doc_count(count);
+    }
     Ok(Some(SegmentEntry::new(segment_meta, delete_cursor, None)))
 }
 
