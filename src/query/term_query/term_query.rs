@@ -89,12 +89,9 @@ impl TermQuery {
         &self,
         enable_scoring: EnableScoring<'_>,
     ) -> crate::Result<TermWeight> {
-        let schema = enable_scoring.schema();
-        let field_entry = schema.get_field_entry(self.term.field());
-        if !field_entry.is_indexed() {
-            let error_msg = format!("Field {:?} is not indexed.", field_entry.name());
-            return Err(crate::TantivyError::SchemaError(error_msg));
-        }
+        enable_scoring
+            .schema()
+            .indexed_field_entry(self.term.field())?;
         let bm25_weight = match enable_scoring {
             EnableScoring::Enabled {
                 statistics_provider,

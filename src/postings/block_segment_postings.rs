@@ -219,8 +219,7 @@ impl BlockSegmentPostings {
 
     /// Returns the array of docs in the current block.
     ///
-    /// Before the first call to `.advance()`, the block
-    /// returned by `.docs()` is empty.
+    /// Opening a list loads its first block. An empty slice indicates exhaustion.
     #[inline]
     pub fn docs(&self) -> &[DocId] {
         debug_assert!(self.block_is_loaded());

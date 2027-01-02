@@ -11,21 +11,55 @@ use crate::{DocId, TERMINATED};
 /// a term in a `Segment`.
 ///
 /// As we iterate through the `SegmentPostings`, the frequencies are optionally decoded.
-/// Positions on the other hand, are optionally entirely decoded upfront.
+/// Positions, when available, are read on demand.
 #[derive(Clone)]
 pub struct SegmentPostings {
     pub(crate) block_cursor: BlockSegmentPostings,
     cur: usize,
     position_reader: Option<PositionReader>,
+    last_read: LastRead,
+}
+
+/// The document whose positions were read last.
+#[derive(Clone, Copy, Default)]
+struct LastRead {
+    /// Position offset of its block.
+    block: u64,
+    /// Its place in the block.
+    cur: usize,
+    /// Offset of its first position.
+    offset: u64,
 }
 
 impl SegmentPostings {
+    /// Visit the remaining postings below `end` in decoded blocks. Leave the
+    /// cursor on the first posting at or above the bound, or at TERMINATED.
+    #[inline]
+    pub(crate) fn for_each_block_until(&mut self, end: DocId, mut visit: impl FnMut(&[DocId])) {
+        loop {
+            let docs = &self.block_cursor.docs()[self.cur..];
+            let Some(&last) = docs.last() else {
+                return;
+            };
+            if last >= end {
+                let n = docs.partition_point(|&doc| doc < end);
+                visit(&docs[..n]);
+                self.cur += n;
+                return;
+            }
+            visit(docs);
+            self.block_cursor.advance();
+            self.cur = 0;
+        }
+    }
+
     /// Returns an empty segment postings object
     pub fn empty() -> Self {
         SegmentPostings {
             block_cursor: BlockSegmentPostings::empty(),
             cur: 0,
             position_reader: None,
+            last_read: LastRead::default(),
         }
     }
 
@@ -150,6 +184,7 @@ impl SegmentPostings {
             block_cursor: segment_block_postings,
             cur: 0, // cursor within the block
             position_reader,
+            last_read: LastRead::default(),
         }
     }
 }
@@ -245,14 +280,22 @@ impl Postings for SegmentPostings {
                 !self.block_cursor.freqs().is_empty(),
                 "No positions available"
             );
-            let read_offset = self.block_cursor.position_offset()
-                + (self.block_cursor.freqs()[..self.cur]
-                    .iter()
-                    .cloned()
-                    .sum::<u32>() as u64);
+            // Count on from the last document if it is in the same block.
+            let block = self.block_cursor.position_offset();
+            if self.last_read.block != block {
+                self.last_read = LastRead {
+                    block,
+                    cur: 0,
+                    offset: block,
+                };
+            }
+            let last = &mut self.last_read;
+            let freqs = &self.block_cursor.freqs()[last.cur..self.cur];
+            last.offset += u64::from(freqs.iter().sum::<u32>());
+            last.cur = self.cur;
             // TODO: instead of zeroing the output, we could use MaybeUninit or similar.
             output.resize(prev_len + term_freq as usize, 0u32);
-            position_reader.read(read_offset, &mut output[prev_len..]);
+            position_reader.read(last.offset, &mut output[prev_len..]);
             let mut cum = offset;
             let mut ascending = true;
             for output_mut in output[prev_len..].iter_mut() {
@@ -312,6 +355,34 @@ mod tests {
         let all_deleted =
             AliveBitSet::for_test_from_deleted_docs(&[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11], 12);
         assert_eq!(docs.doc_freq_given_deletes(&all_deleted), 0);
+    }
+
+    #[test]
+    fn test_positions_after_skipping_a_frequent_document() -> crate::Result<()> {
+        let mut buffer = Vec::new();
+        let mut serializer = PositionSerializer::new(&mut buffer);
+        serializer.write_positions_delta(&[7]);
+        serializer.write_positions_delta(&[1; 126]);
+        // This document starts at offset 127 and spans two blocks.
+        serializer.write_positions_delta(&[2, 3, 4]);
+        serializer.write_positions_delta(&[6]);
+        serializer.close_term()?;
+        serializer.close()?;
+        let mut postings =
+            SegmentPostings::create_from_docs_and_tfs(&[(0, 1), (1, 126), (2, 3), (3, 1)], None);
+        postings.position_reader = Some(PositionReader::open(OwnedBytes::new(buffer))?);
+        let mut positions = vec![20];
+        postings.append_positions_with_offset(1, &mut positions);
+        assert_eq!(positions, [20, 8]);
+        assert_eq!(postings.seek(2), 2);
+        postings.append_positions_with_offset(10, &mut positions);
+        assert_eq!(positions, [20, 8, 12, 15, 19]);
+        postings.positions(&mut positions);
+        assert_eq!(positions, [2, 5, 9]);
+        assert_eq!(postings.advance(), 3);
+        postings.positions_with_offset(2, &mut positions);
+        assert_eq!(positions, [8]);
+        Ok(())
     }
 
     // Indexes written before positions were sorted keep a step back as a wrapped difference.

@@ -20,14 +20,6 @@ impl<TPostings: Postings> PostingsWithOffset<TPostings> {
     fn new(postings: TPostings, offset: u32) -> Self {
         Self { offset, postings }
     }
-
-    fn positions(&mut self, output: &mut Vec<u32>) {
-        self.postings.positions_with_offset(self.offset, output)
-    }
-
-    fn raw_positions(&mut self, output: &mut Vec<u32>) {
-        self.postings.positions(output)
-    }
 }
 
 impl<TPostings: Postings> DocSet for PostingsWithOffset<TPostings> {
@@ -75,6 +67,10 @@ struct RepeatedTermGroup {
 
 pub(crate) struct RepeatedPhraseScorer<TPostings: Postings> {
     intersection_docset: Intersection<PostingsWithOffset<TPostings>, PostingsWithOffset<TPostings>>,
+    matcher: RepeatedPhraseMatcher,
+}
+
+pub(super) struct RepeatedPhraseMatcher {
     groups: Vec<RepeatedTermGroup>,
     slop: u32,
     right_positions: Vec<u32>,
@@ -281,27 +277,13 @@ impl<TPostings: Postings> RepeatedPhraseScorer<TPostings> {
             }
         }
         debug_assert!(groups.iter().any(|group| group.offsets.len() > 1));
-        for group in &mut groups {
-            group
-                .offsets
-                .sort_unstable_by(|left, right| right.cmp(left));
-            // A term that the query holds twice at one offset is a single requirement.
-            group.offsets.dedup();
-        }
-
         let postings = postings_with_ids
             .into_iter()
             .map(|(postings, _)| postings)
             .collect();
         let mut scorer = RepeatedPhraseScorer {
             intersection_docset: Intersection::new(postings),
-            groups,
-            slop,
-            right_positions: Vec::with_capacity(100),
-            position_indices: Vec::new(),
-            current_spans: Vec::with_capacity(100),
-            spans_buffer: Vec::with_capacity(100),
-            term_spans: Vec::with_capacity(100),
+            matcher: RepeatedPhraseMatcher::new(groups, slop, 100),
         };
         if scorer.doc() != TERMINATED && !scorer.phrase_match() {
             scorer.advance();
@@ -310,14 +292,77 @@ impl<TPostings: Postings> RepeatedPhraseScorer<TPostings> {
     }
 
     fn phrase_match(&mut self) -> bool {
-        self.current_spans.clear();
-        for (group_index, group) in self.groups.iter().enumerate() {
-            let postings = self
+        self.matcher.matches(|group, output| {
+            let list = self
                 .intersection_docset
                 .docset_mut_specialized(group.postings_index);
+            group.read(&mut list.postings, output)
+        })
+    }
+}
+
+impl RepeatedTermGroup {
+    fn read(&self, list: &mut impl Postings, output: &mut Vec<u32>) -> bool {
+        if self.offsets.len() == 1 {
+            list.positions_with_offset(self.offsets[0], output);
+        } else {
+            // Distinct query offsets need distinct token positions.
+            if (list.term_freq() as usize) < self.offsets.len() {
+                return false;
+            }
+            list.positions(output);
+        }
+        output.dedup();
+        true
+    }
+}
+
+impl RepeatedPhraseMatcher {
+    pub(super) fn for_candidates<'a>(
+        terms: impl Iterator<Item = &'a [usize]>,
+        last: usize,
+        slop: u32,
+    ) -> Self {
+        let groups = terms
+            .enumerate()
+            .map(|(postings_index, positions)| RepeatedTermGroup {
+                postings_index,
+                offsets: positions.iter().map(|&pos| (last - pos) as u32).collect(),
+            })
+            .collect();
+        Self::new(groups, slop, 0)
+    }
+
+    pub(super) fn matches_candidates(&mut self, lists: &mut [impl Postings]) -> bool {
+        self.matches(|group, output| group.read(&mut lists[group.postings_index], output))
+    }
+
+    fn new(mut groups: Vec<RepeatedTermGroup>, slop: u32, capacity: usize) -> Self {
+        for group in &mut groups {
+            group
+                .offsets
+                .sort_unstable_by(|left, right| right.cmp(left));
+            // A term that the query holds twice at one offset is a single requirement.
+            group.offsets.dedup();
+        }
+        Self {
+            groups,
+            slop,
+            right_positions: Vec::with_capacity(capacity),
+            position_indices: Vec::new(),
+            current_spans: Vec::with_capacity(capacity),
+            spans_buffer: Vec::with_capacity(capacity),
+            term_spans: Vec::with_capacity(capacity),
+        }
+    }
+
+    fn matches(&mut self, mut read: impl FnMut(&RepeatedTermGroup, &mut Vec<u32>) -> bool) -> bool {
+        self.current_spans.clear();
+        for (group_index, group) in self.groups.iter().enumerate() {
+            if !read(group, &mut self.right_positions) {
+                return false;
+            }
             if group.offsets.len() == 1 {
-                postings.positions(&mut self.right_positions);
-                self.right_positions.dedup();
                 self.term_spans.clear();
                 self.term_spans.reserve(self.right_positions.len());
                 self.term_spans
@@ -326,8 +371,6 @@ impl<TPostings: Postings> RepeatedPhraseScorer<TPostings> {
                         right: position,
                     }));
             } else {
-                postings.raw_positions(&mut self.right_positions);
-                self.right_positions.dedup();
                 build_repeated_term_frontier(
                     &self.right_positions,
                     &group.offsets,

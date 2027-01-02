@@ -59,14 +59,18 @@ impl<TPostings: Postings> DocSet for PostingsWithOffset<TPostings> {
 
 pub struct PhraseScorer<TPostings: Postings> {
     intersection_docset: Intersection<PostingsWithOffset<TPostings>, PostingsWithOffset<TPostings>>,
-    num_terms: usize,
-    left_positions: Vec<u32>,
-    right_positions: Vec<u32>,
+    matcher: PhraseMatcher,
     phrase_count: u32,
     fieldnorm_reader: FieldNormReader,
     similarity_weight_opt: Option<Bm25Weight>,
-    slop: u32,
+}
 
+/// Position matching shared by full scans and sparse document probes.
+pub(super) struct PhraseMatcher {
+    num_terms: usize,
+    slop: u32,
+    left_positions: Vec<u32>,
+    right_positions: Vec<u32>,
     current_spans: Vec<PositionSpan>,
     spans_buffer: Vec<PositionSpan>,
 }
@@ -554,27 +558,12 @@ impl<TPostings: Postings> PhraseScorer<TPostings> {
                 PostingsWithOffset::new(postings, (max_offset - offset) as u32)
             })
             .collect::<Vec<_>>();
-        // Must match the multi-term slop branches in `phrase_exists` and `compute_phrase_match`.
-        let needs_span_buffers = slop > 0 && num_docsets > 2;
         let mut scorer = PhraseScorer {
             intersection_docset: Intersection::new(postings_with_offsets),
-            num_terms: num_docsets,
-            left_positions: Vec::with_capacity(100),
-            right_positions: Vec::with_capacity(100),
+            matcher: PhraseMatcher::new(num_docsets, slop, 100),
             phrase_count: 0u32,
             similarity_weight_opt,
             fieldnorm_reader,
-            slop,
-            current_spans: if needs_span_buffers {
-                Vec::with_capacity(100)
-            } else {
-                Vec::new()
-            },
-            spans_buffer: if needs_span_buffers {
-                Vec::with_capacity(100)
-            } else {
-                Vec::new()
-            },
         };
         if scorer.doc() != TERMINATED && !scorer.phrase_match() {
             scorer.advance();
@@ -587,29 +576,49 @@ impl<TPostings: Postings> PhraseScorer<TPostings> {
     }
 
     pub(crate) fn get_intersection(&mut self) -> &[u32] {
-        intersection(&mut self.left_positions, &self.right_positions);
-        &self.left_positions
+        intersection(
+            &mut self.matcher.left_positions,
+            &self.matcher.right_positions,
+        );
+        &self.matcher.left_positions
     }
 
     fn phrase_match(&mut self) -> bool {
+        let lists = &mut self.intersection_docset;
+        let read = |i, output: &mut Vec<u32>| lists.docset_mut_specialized(i).positions(output);
         if self.similarity_weight_opt.is_some() {
-            let count = self.compute_phrase_count();
-            self.phrase_count = count;
-            count > 0u32
+            self.phrase_count = self.matcher.compute_phrase_count(read);
+            self.phrase_count > 0
         } else {
-            self.phrase_exists()
+            self.matcher.phrase_exists(read)
+        }
+    }
+}
+
+impl PhraseMatcher {
+    // Full scans preallocate their usual buffers. Sparse probes defer allocation
+    // until a document actually holds every term.
+    pub(super) fn new(num_terms: usize, slop: u32, capacity: usize) -> Self {
+        let spans = if slop > 0 && num_terms > 2 {
+            capacity
+        } else {
+            0
+        };
+        Self {
+            num_terms,
+            slop,
+            left_positions: Vec::with_capacity(capacity),
+            right_positions: Vec::with_capacity(capacity),
+            current_spans: Vec::with_capacity(spans),
+            spans_buffer: Vec::with_capacity(spans),
         }
     }
 
-    fn phrase_exists(&mut self) -> bool {
+    pub(super) fn phrase_exists(&mut self, mut read: impl FnMut(usize, &mut Vec<u32>)) -> bool {
         // Keep the common two-term path independent of the multi-term span setup.
         if self.num_terms == 2 {
-            self.intersection_docset
-                .docset_mut_specialized(0)
-                .positions(&mut self.left_positions);
-            self.intersection_docset
-                .docset_mut_specialized(1)
-                .positions(&mut self.right_positions);
+            read(0, &mut self.left_positions);
+            read(1, &mut self.right_positions);
             return if self.has_slop() {
                 intersection_exists_with_slop(
                     &self.left_positions,
@@ -621,18 +630,16 @@ impl<TPostings: Postings> PhraseScorer<TPostings> {
             };
         }
         if self.has_slop() {
-            return self.phrase_exists_with_slop();
+            return self.phrase_exists_with_slop(read);
         }
-        self.compute_phrase_match();
+        self.compute_phrase_match(read);
         intersection_exists(&self.left_positions, &self.right_positions)
     }
 
     // Keep the multi-term setup out of the common two-term phrase-match path.
     #[inline(never)]
-    fn phrase_exists_with_slop(&mut self) -> bool {
-        self.intersection_docset
-            .docset_mut_specialized(0)
-            .positions(&mut self.left_positions);
+    fn phrase_exists_with_slop(&mut self, mut read: impl FnMut(usize, &mut Vec<u32>)) -> bool {
+        read(0, &mut self.left_positions);
         self.current_spans.clear();
         self.current_spans.reserve(self.left_positions.len());
         self.current_spans
@@ -642,9 +649,7 @@ impl<TPostings: Postings> PhraseScorer<TPostings> {
             }));
 
         for i in 1..self.num_terms - 1 {
-            self.intersection_docset
-                .docset_mut_specialized(i)
-                .positions(&mut self.right_positions);
+            read(i, &mut self.right_positions);
             merge_span_frontier(
                 &mut self.current_spans,
                 &self.right_positions,
@@ -656,9 +661,7 @@ impl<TPostings: Postings> PhraseScorer<TPostings> {
             }
         }
 
-        self.intersection_docset
-            .docset_mut_specialized(self.num_terms - 1)
-            .positions(&mut self.right_positions);
+        read(self.num_terms - 1, &mut self.right_positions);
         intersection_exists_with_slop_with_spans(
             &self.current_spans,
             &self.right_positions,
@@ -666,8 +669,8 @@ impl<TPostings: Postings> PhraseScorer<TPostings> {
         )
     }
 
-    fn compute_phrase_count(&mut self) -> u32 {
-        self.compute_phrase_match();
+    fn compute_phrase_count(&mut self, read: impl FnMut(usize, &mut Vec<u32>)) -> u32 {
+        self.compute_phrase_match(read);
         if self.has_slop() {
             if self.num_terms > 2 {
                 intersection_count_with_slop_with_spans(
@@ -689,10 +692,8 @@ impl<TPostings: Postings> PhraseScorer<TPostings> {
         }
     }
 
-    fn compute_phrase_match(&mut self) {
-        self.intersection_docset
-            .docset_mut_specialized(0)
-            .positions(&mut self.left_positions);
+    fn compute_phrase_match(&mut self, mut read: impl FnMut(usize, &mut Vec<u32>)) {
+        read(0, &mut self.left_positions);
 
         if self.has_slop() && self.num_terms > 2 {
             // If having slop, we should keep the position span info to consider all possible
@@ -705,9 +706,7 @@ impl<TPostings: Postings> PhraseScorer<TPostings> {
                     right: pos,
                 }));
             for i in 1..self.num_terms - 1 {
-                self.intersection_docset
-                    .docset_mut_specialized(i)
-                    .positions(&mut self.right_positions);
+                read(i, &mut self.right_positions);
                 intersection_count_with_slop_with_spans(
                     &mut self.current_spans,
                     &self.right_positions,
@@ -721,9 +720,7 @@ impl<TPostings: Postings> PhraseScorer<TPostings> {
             }
         } else if !self.has_slop() {
             for i in 1..self.num_terms - 1 {
-                self.intersection_docset
-                    .docset_mut_specialized(i)
-                    .positions(&mut self.right_positions);
+                read(i, &mut self.right_positions);
 
                 intersection(&mut self.left_positions, &self.right_positions);
 
@@ -732,9 +729,7 @@ impl<TPostings: Postings> PhraseScorer<TPostings> {
                 }
             }
         }
-        self.intersection_docset
-            .docset_mut_specialized(self.num_terms - 1)
-            .positions(&mut self.right_positions);
+        read(self.num_terms - 1, &mut self.right_positions);
     }
 
     fn has_slop(&self) -> bool {
