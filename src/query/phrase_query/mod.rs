@@ -1,3 +1,4 @@
+mod candidate;
 mod phrase_query;
 mod phrase_scorer;
 mod phrase_weight;
@@ -6,6 +7,7 @@ mod regex_phrase_weight;
 mod repeated_phrase_scorer;
 mod repeated_phrase_weight;
 
+pub(crate) use self::candidate::CandidatePhrase;
 pub use self::phrase_query::PhraseQuery;
 pub(crate) use self::phrase_scorer::intersection_count;
 pub use self::phrase_scorer::PhraseScorer;

@@ -307,6 +307,22 @@ impl Schema {
         &self.0.fields[field.field_id() as usize]
     }
 
+    /// The entry of an indexed field, or an error.
+    pub(crate) fn indexed_field_entry(&self, field: Field) -> crate::Result<&FieldEntry> {
+        let Some(entry) = self.0.fields.get(field.field_id() as usize) else {
+            return Err(TantivyError::InvalidArgument(
+                "term field does not exist in this schema".into(),
+            ));
+        };
+        if !entry.is_indexed() {
+            return Err(TantivyError::SchemaError(format!(
+                "Field {:?} is not indexed.",
+                entry.name()
+            )));
+        }
+        Ok(entry)
+    }
+
     /// Return the field name for a given `Field`.
     pub fn get_field_name(&self, field: Field) -> &str {
         self.get_field_entry(field).name()

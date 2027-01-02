@@ -118,7 +118,7 @@ impl PhraseQuery {
         enable_scoring: EnableScoring<'_>,
     ) -> crate::Result<PhraseWeight> {
         let schema = enable_scoring.schema();
-        let field_entry = schema.get_field_entry(self.field);
+        let field_entry = schema.indexed_field_entry(self.field)?;
         let has_positions = field_entry
             .field_type()
             .get_index_record_option()
